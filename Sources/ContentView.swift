@@ -1,22 +1,23 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var session = SSHSession()
+    @State private var sessions: [TerminalTab] = []
+    @State private var activeTabID: UUID?
+    @State private var connecting = false
     @State private var hosts: [SSHHost] = SSHHostStore.load()
     @State private var selectedID: UUID?
     @State private var editingHost: SSHHost?
     @State private var missingPassword = false
     @State private var showDeleteConfirmation = false
     @State private var pendingDeleteID: UUID?
-    @State private var command = ""
-    @FocusState private var commandFocused: Bool
+
 
     private var selectedHost: SSHHost? { hosts.first(where: { $0.id == selectedID }) }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                if !session.connected {
+                if sessions.isEmpty {
                     HStack {
                         Text("我的服务器").font(.title3.bold())
                         Spacer()
@@ -84,69 +85,55 @@ struct ContentView: View {
                             Button {
                                 connect(selectedHost)
                             } label: {
-                                Label(session.busy ? "连接中…" : "连接 \(selectedHost.displayName)", systemImage: "link")
+                                Label(connecting ? "连接中…" : "连接 \(selectedHost.displayName)", systemImage: "link")
                                     .font(.headline)
                                     .frame(minWidth: 180)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(session.busy || selectedHost.address.isEmpty)
+                            .disabled(connecting || selectedHost.address.isEmpty)
                         }
                     }
                 } else {
                     HStack {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        Text(selectedHost?.displayName ?? "已连接").font(.subheadline)
+                        Image(systemName: "server.rack").foregroundStyle(.secondary)
+                        Text(selectedHost?.displayName ?? "服务器").font(.subheadline)
                         Spacer()
-                        Button("断开") {
-                            commandFocused = false
-                            Task { await session.disconnect() }
-                        }
+                        Button {
+                            if let host = selectedHost { connect(host) }
+                        } label: { Image(systemName: "plus") }
+                        .disabled(connecting || sessions.count >= 5)
+                        .accessibilityLabel("新建会话")
                     }
-                }
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(session.log.isEmpty ? "SSH 命令输出将显示在这里" : session.log)
-                            .font(.system(size: 13, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                        Color.clear.frame(height: 1).id("end")
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { commandFocused = false }
-                    .padding(12)
-                    .background(Color(red: 0.07, green: 0.09, blue: 0.12))
-                    .foregroundStyle(.green)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .onChange(of: session.log) {
-                        proxy.scrollTo("end", anchor: .bottom)
-                    }
-                }
-
-                if session.connected {
-                    HStack {
-                        ZStack(alignment: .topLeading) {
-                            if command.isEmpty {
-                                Text("点击输入命令")
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 8)
-                                    .allowsHitTesting(false)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(sessions) { tab in
+                                HStack(spacing: 8) {
+                                    Button("终端 \(tab.number)") { activeTabID = tab.id }
+                                        .buttonStyle(.plain)
+                                    Button { close(tab) } label: {
+                                        Image(systemName: "xmark").font(.caption)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("关闭终端 \(tab.number)")
+                                }
+                                .padding(10)
+                                .background(activeTabID == tab.id ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
-                            TextEditor(text: $command)
-                                .scrollContentBackground(.hidden)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .focused($commandFocused)
-                                .padding(.horizontal, 4)
                         }
-                        .font(.system(.body, design: .monospaced))
-                        .frame(height: CGFloat(min(6, max(1, command.components(separatedBy: .newlines).count))) * 22 + 18)
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
-                        Button("执行", action: send)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(session.busy || command.isEmpty)
                     }
+                }
+
+                if let tab = sessions.first(where: { $0.id == activeTabID }) {
+                    TerminalPane(tab: tab).id(tab.id)
+                } else {
+                    Text("SSH 命令输出将显示在这里")
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(.green)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .background(Color(red: 0.07, green: 0.09, blue: 0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             }
             .padding()
@@ -161,11 +148,10 @@ struct ContentView: View {
                         selectedID = hosts.first?.id
                     }
                 }
-                commandFocused = false
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清屏") { session.clear() }
+                    Button("清屏") { sessions.first(where: { $0.id == activeTabID })?.session.clear() }
                 }
             }
             .confirmationDialog("删除这台服务器？", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
@@ -222,27 +208,118 @@ struct ContentView: View {
     private func select(_ host: SSHHost) {
         selectedID = host.id
         UserDefaults.standard.set(host.id.uuidString, forKey: "ssh.lastHostID")
-        commandFocused = false
     }
 
     private func connect(_ host: SSHHost) {
-        guard let port = Int(host.port), (1...65535).contains(port) else { return }
+        guard !connecting, sessions.count < 5,
+              let port = Int(host.port), (1...65535).contains(port) else { return }
         let savedPassword = SSHPasswordStore.load(account: host.credentialAccount)
         guard !savedPassword.isEmpty else {
             missingPassword = true
             return
         }
-        commandFocused = false
-        Task { await session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines),
-                                     port: port, user: host.username, password: savedPassword) }
+        let tab = TerminalTab(number: (sessions.map(\.number).max() ?? 0) + 1)
+        sessions.append(tab)
+        activeTabID = tab.id
+        connecting = true
+        Task {
+            await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      port: port, user: host.username, password: savedPassword)
+            connecting = false
+        }
     }
 
-    private func send() {
-        guard !session.busy else { return }
-        let value = command
-        command = ""
-        commandFocused = false
-        Task { await session.run(value) }
+    private func close(_ tab: TerminalTab) {
+        guard !tab.session.busy else { return }
+        Task {
+            await tab.session.disconnect()
+            sessions.removeAll { $0.id == tab.id }
+            if activeTabID == tab.id { activeTabID = sessions.last?.id }
+        }
+    }
+}
+
+@MainActor
+private final class TerminalTab: Identifiable {
+    let id = UUID()
+    let number: Int
+    let session = SSHSession()
+    var draft = ""
+    init(number: Int) { self.number = number }
+}
+
+private struct TerminalPane: View {
+    let tab: TerminalTab
+    @ObservedObject private var session: SSHSession
+    @State private var command: String
+    @FocusState private var commandFocused: Bool
+
+    init(tab: TerminalTab) {
+        self.tab = tab
+        _session = ObservedObject(wrappedValue: tab.session)
+        _command = State(initialValue: tab.draft)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(session.log.isEmpty ? "SSH 命令输出将显示在这里" : session.log)
+                        .font(.system(size: 13, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    Color.clear.frame(height: 1).id("end")
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { commandFocused = false }
+                .padding(12)
+                .background(Color(red: 0.07, green: 0.09, blue: 0.12))
+                .foregroundStyle(.green)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .onChange(of: session.log) { proxy.scrollTo("end", anchor: .bottom) }
+                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            if session.connected {
+                HStack {
+                    ZStack(alignment: .topLeading) {
+                        if command.isEmpty {
+                            Text("点击输入命令").foregroundStyle(.secondary)
+                                .padding(.horizontal, 9).padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $command)
+                            .scrollContentBackground(.hidden)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($commandFocused)
+                            .padding(.horizontal, 4)
+                    }
+                    .font(.system(.body, design: .monospaced))
+                    .frame(height: CGFloat(min(6, max(1, command.components(separatedBy: .newlines).count))) * 22 + 18)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
+                    if !command.isEmpty {
+                        Button {
+                            command = ""
+                            tab.draft = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("清空命令")
+                    }
+                    Button("执行") {
+                        guard !session.busy else { return }
+                        let value = command
+                        command = ""
+                        tab.draft = ""
+                        commandFocused = false
+                        Task { await session.run(value) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(session.busy || command.isEmpty)
+                }
+                .onChange(of: command) { tab.draft = command }
+            }
+        }
     }
 }
 
