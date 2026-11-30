@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var selectedID: UUID?
     @State private var editingHost: SSHHost?
     @State private var missingPassword = false
+    @State private var passwordHost: SSHHost?
     @State private var showDeleteConfirmation = false
     @State private var pendingDeleteID: UUID?
 
@@ -96,10 +97,16 @@ struct ContentView: View {
                 } else {
                     HStack {
                         Image(systemName: "server.rack").foregroundStyle(.secondary)
-                        Text(selectedHost?.displayName ?? "服务器").font(.subheadline)
+                        Text(sessions.first(where: { $0.id == activeTabID })?.host.displayName ?? "服务器").font(.subheadline)
                         Spacer()
-                        Button {
-                            if let host = selectedHost { connect(host) }
+                        Menu {
+                            ForEach(hosts) { host in
+                                Button {
+                                    connect(host)
+                                } label: {
+                                    Label("\(host.displayName) · \(host.address)", systemImage: "server.rack")
+                                }
+                            }
                         } label: { Image(systemName: "plus") }
                         .disabled(connecting || sessions.count >= 5)
                         .accessibilityLabel("新建会话")
@@ -108,7 +115,7 @@ struct ContentView: View {
                         HStack(spacing: 8) {
                             ForEach(sessions) { tab in
                                 HStack(spacing: 8) {
-                                    Button("终端 \(tab.number)") { activeTabID = tab.id }
+                                    Button("\(tab.host.displayName) · \(tab.number)") { activeTabID = tab.id }
                                         .buttonStyle(.plain)
                                     Button { close(tab) } label: {
                                         Image(systemName: "xmark").font(.caption)
@@ -160,7 +167,7 @@ struct ContentView: View {
                 }
             }
             .alert("未保存 SSH 密码", isPresented: $missingPassword) {
-                Button("去编辑") { editingHost = selectedHost }
+                Button("去编辑") { editingHost = passwordHost }
                 Button("取消", role: .cancel) { }
             } message: {
                 Text("请在服务器配置中填写并保存密码。")
@@ -215,10 +222,11 @@ struct ContentView: View {
               let port = Int(host.port), (1...65535).contains(port) else { return }
         let savedPassword = SSHPasswordStore.load(account: host.credentialAccount)
         guard !savedPassword.isEmpty else {
+            passwordHost = host
             missingPassword = true
             return
         }
-        let tab = TerminalTab(number: (sessions.map(\.number).max() ?? 0) + 1)
+        let tab = TerminalTab(host: host, number: (sessions.map(\.number).max() ?? 0) + 1)
         sessions.append(tab)
         activeTabID = tab.id
         connecting = true
@@ -243,9 +251,13 @@ struct ContentView: View {
 private final class TerminalTab: Identifiable {
     let id = UUID()
     let number: Int
+    let host: SSHHost
     let session = SSHSession()
     var draft = ""
-    init(number: Int) { self.number = number }
+    init(host: SSHHost, number: Int) {
+        self.host = host
+        self.number = number
+    }
 }
 
 private struct TerminalPane: View {
