@@ -6,7 +6,7 @@ extension SSHHost {
     }
 }
 
-private enum Page: Hashable { case servers, shortcuts }
+private enum Page: Hashable { case servers, shortcuts, settings }
 
 private struct Shortcut: Identifiable, Codable {
     var id = UUID()
@@ -47,7 +47,6 @@ struct ContentView: View {
     @State private var showDelete = false
     @State private var showAlert = false
     @State private var message = ""
-    @State private var showSettings = false
     @State private var shortcuts: [Shortcut] = []
     @State private var editingShortcut: Shortcut?
     @AppStorage("myssh.appearance") private var appearance = "system"
@@ -72,6 +71,7 @@ struct ContentView: View {
                 serverPage.navigationDestination(isPresented: $showTerminal) { terminalPage }
             }.tabItem { Label("服务器", systemImage: "server.rack") }.tag(Page.servers)
             NavigationStack { shortcutPage }.tabItem { Label("快捷命令", systemImage: "bolt") }.tag(Page.shortcuts)
+            NavigationStack { settingsPage }.tabItem { Label("设置", systemImage: "gearshape") }.tag(Page.settings)
         }
         .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         .onAppear {
@@ -108,32 +108,6 @@ struct ContentView: View {
             if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
             Button("关闭", role: .cancel) { passwordHost = nil }
         } message: { Text(message) }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                Form {
-                    Picker("外观", selection: $appearance) {
-                        Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
-                    }
-                    Section("终端字号") {
-                        Slider(value: $fontSize, in: 10...22, step: 1)
-                        Text("\(Int(fontSize)) pt")
-                    }
-                    Section("安全") {
-                        Text("首次连接只需确认服务器指纹，之后自动校验。可在主机配置中手动填写已核实的服务器公钥。密码和私钥保存在系统钥匙串。")
-                        Toggle("保存跨会话命令历史", isOn: $persistHistory)
-                        Text("默认不持久化命令历史。启用后历史保存在本机，请勿输入或保存明文令牌。")
-                        Button("清除已保存历史", role: .destructive) {
-                            for host in hosts { UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString) }
-                            for tab in sessions { tab.history = [] }
-                        }
-                        Button("导出主机配置（不含密码或私钥）") {
-                            if let data = try? JSONEncoder().encode(hosts) { UIPasteboard.general.string = String(decoding: data, as: UTF8.self) }
-                        }
-                    }.font(.footnote).foregroundStyle(.secondary)
-                }.navigationTitle("设置")
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showSettings = false } } }
-            }
-        }
         .sheet(item: $editingShortcut) { item in
             ShortcutEditor(item: item, hosts: hosts) { updated in
                 if let i = shortcuts.firstIndex(where: { $0.id == updated.id }) { shortcuts[i] = updated }
@@ -141,6 +115,29 @@ struct ContentView: View {
                 saveShortcuts(); editingShortcut = nil
             }
         }
+    }
+    private var settingsPage: some View {
+        Form {
+            Picker("外观", selection: $appearance) {
+                Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
+            }
+            Section("终端字号") {
+                Slider(value: $fontSize, in: 10...22, step: 1)
+                Text("\(Int(fontSize)) pt")
+            }
+            Section("安全") {
+                Text("首次连接只需确认服务器指纹，之后自动校验。可在主机配置中手动填写已核实的服务器公钥。密码和私钥保存在系统钥匙串。")
+                Toggle("保存跨会话命令历史", isOn: $persistHistory)
+                Text("默认不持久化命令历史。启用后历史保存在本机，请勿输入或保存明文令牌。")
+                Button("清除已保存历史", role: .destructive) {
+                    for host in hosts { UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString) }
+                    for tab in sessions { tab.history = [] }
+                }
+                Button("导出主机配置（不含密码或私钥）") {
+                    if let data = try? JSONEncoder().encode(hosts) { UIPasteboard.general.string = String(decoding: data, as: UTF8.self) }
+                }
+            }.font(.footnote).foregroundStyle(.secondary)
+        }.navigationTitle("设置")
     }
     private var serverPage: some View {
         ScrollView {
@@ -195,7 +192,6 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { editingHost = SSHHost() } label: { Image(systemName: "plus") }
-                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
     }
@@ -215,15 +211,13 @@ struct ContentView: View {
                         .id(tab.id).padding(.horizontal, 10)
                 }
             }
-        }.navigationTitle("终端").navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(true)
+        }.navigationTitle("终端").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button { showTerminal = false } label: { Label("服务器", systemImage: "chevron.left") } }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         ForEach(hosts) { host in Button(host.displayName, systemImage: "server.rack") { connect(host) } }
                         Button("新增服务器") { editingHost = SSHHost() }
                     } label: { Image(systemName: "plus") }.disabled(sessions.count >= 5)
-                    Button("清屏") { active?.session.clear() }
                 }
             }.toolbar(.hidden, for: .tabBar)
     }
@@ -448,6 +442,8 @@ private struct TerminalPane: View {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
                 Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
                 Button { if let text = UIPasteboard.general.string { tab.draft += text } } label: { Image(systemName: "clipboard") }
+                Button { session.clear() } label: { Image(systemName: "eraser") }
+                    .accessibilityLabel("清屏").disabled(session.busy)
                 Spacer()
                 Button { searching.toggle(); if !searching { search = "" } } label: { Image(systemName: "magnifyingglass") }
                 Button { focused = false; editor = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
