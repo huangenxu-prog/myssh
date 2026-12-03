@@ -1,335 +1,469 @@
 import SwiftUI
 
+private enum Page: Hashable { case servers, terminal, shortcuts }
+
+private struct Shortcut: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var command: String
+    var hostID: UUID? = nil
+}
+
+@MainActor
+private final class TerminalTab: ObservableObject, Identifiable {
+    let id = UUID()
+    let number: Int
+    let host: SSHHost
+    let session = SSHSession()
+    @Published var draft = ""
+    @Published var history: [String] = []
+    init(host: SSHHost, number: Int) { self.host = host; self.number = number }
+    func remember(_ command: String) {
+        history.removeAll { $0 == command }; history.insert(command, at: 0)
+        if history.count > 50 { history.removeLast(history.count - 50) }
+    }
+}
+
 struct ContentView: View {
+    @State private var page: Page = .servers
     @State private var sessions: [TerminalTab] = []
     @State private var activeTabID: UUID?
-    @State private var connecting = false
-    @State private var hosts: [SSHHost] = SSHHostStore.load()
-    @State private var selectedID: UUID?
+    @State private var hosts = SSHHostStore.load()
     @State private var editingHost: SSHHost?
-    @State private var missingPassword = false
+    @State private var pendingDelete: SSHHost?
     @State private var passwordHost: SSHHost?
-    @State private var showDeleteConfirmation = false
-    @State private var pendingDeleteID: UUID?
-
-
-    private var selectedHost: SSHHost? { hosts.first(where: { $0.id == selectedID }) }
-
+    @State private var showDelete = false
+    @State private var showAlert = false
+    @State private var message = ""
+    @State private var showSettings = false
+    @State private var shortcuts: [Shortcut] = []
+    @State private var editingShortcut: Shortcut?
+    @AppStorage("myssh.appearance") private var appearance = "system"
+    @AppStorage("myssh.fontSize") private var fontSize = 13.0
+    private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
+    private let builtIns = [
+        Shortcut(title: "内存状态", command: "free -h"),
+        Shortcut(title: "磁盘空间", command: "df -h"),
+        Shortcut(title: "系统负载", command: "uptime"),
+        Shortcut(title: "容器状态", command: "docker ps"),
+        Shortcut(title: "异常服务", command: "systemctl --failed"),
+        Shortcut(title: "监听端口", command: "ss -lntp")
+    ]
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                if sessions.isEmpty {
-                    HStack {
-                        Text("我的服务器").font(.title3.bold())
-                        Spacer()
+        TabView(selection: $page) {
+            NavigationStack { serverPage }.tabItem { Label("服务器", systemImage: "server.rack") }.tag(Page.servers)
+            NavigationStack { terminalPage }.tabItem { Label("终端", systemImage: "terminal") }.tag(Page.terminal)
+            NavigationStack { shortcutPage }.tabItem { Label("快捷命令", systemImage: "bolt") }.tag(Page.shortcuts)
+        }
+        .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+        .onAppear {
+            if let data = UserDefaults.standard.data(forKey: "myssh.shortcuts.v2"),
+               let values = try? JSONDecoder().decode([Shortcut].self, from: data) { shortcuts = values }
+        }
+        .sheet(item: $editingHost) { host in
+            HostEditor(host: host, onSave: { updated, password in
+                guard SSHPasswordStore.save(password, account: updated.credentialAccount) else {
+                    editingHost = nil; notify("密码保存失败，请重试。"); return
+                }
+                if let i = hosts.firstIndex(where: { $0.id == updated.id }) { hosts[i] = updated } else { hosts.append(updated) }
+                SSHHostStore.save(hosts); editingHost = nil
+            }, onDelete: { editingHost = nil; pendingDelete = host; showDelete = true }, onCancel: { editingHost = nil })
+        }
+        .confirmationDialog("删除服务器？", isPresented: $showDelete, titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                guard let host = pendingDelete else { return }
+                guard !sessions.contains(where: { $0.host.id == host.id }) else { notify("请先关闭此服务器的所有终端。"); return }
+                hosts.removeAll { $0.id == host.id }; SSHHostStore.save(hosts)
+                _ = SSHPasswordStore.save("", account: host.credentialAccount)
+            }
+        }
+        .alert("MySSH", isPresented: $showAlert) {
+            if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
+            Button("关闭", role: .cancel) { passwordHost = nil }
+        } message: { Text(message) }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                Form {
+                    Picker("外观", selection: $appearance) {
+                        Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
+                    }
+                    Section("终端字号") {
+                        Slider(value: $fontSize, in: 10...22, step: 1)
+                        Text("\(Int(fontSize)) pt")
+                    }
+                    Section("安全") {
+                        Text("密码保存在系统钥匙串。主机指纹校验尚未启用，请仅连接可信服务器。")
+                        Text("历史命令仅保存在会话内存。快捷命令保存在本机，请勿保存明文密码或令牌。")
+                    }.font(.footnote).foregroundStyle(.secondary)
+                }.navigationTitle("设置")
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showSettings = false } } }
+            }
+        }
+        .sheet(item: $editingShortcut) { item in
+            ShortcutEditor(item: item, hosts: hosts) { updated in
+                if let i = shortcuts.firstIndex(where: { $0.id == updated.id }) { shortcuts[i] = updated }
+                else { shortcuts.append(updated) }
+                saveShortcuts(); editingShortcut = nil
+            }
+        }
+    }
+    private var serverPage: some View {
+        ScrollView {
+            LazyVStack(spacing: 12) {
+                if hosts.isEmpty { ContentUnavailableView("还没有服务器", systemImage: "server.rack", description: Text("点击右上角添加服务器")) }
+                ForEach(hosts) { host in
+                    let tabs = sessions.filter { $0.host.id == host.id }
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "server.rack").font(.title2).foregroundStyle(.blue)
+                                .frame(width: 44, height: 44).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(host.displayName).font(.headline)
+                                Text("\(host.username)@\(host.address):\(host.port)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("编辑", systemImage: "pencil") { editingHost = host }
+                                Button("复制主机信息", systemImage: "doc.on.doc") { UIPasteboard.general.string = "\(host.username)@\(host.address):\(host.port)" }
+                                Button("上移", systemImage: "arrow.up") { move(host, -1) }
+                                Button("下移", systemImage: "arrow.down") { move(host, 1) }
+                                Button("删除", systemImage: "trash", role: .destructive) { pendingDelete = host; showDelete = true }
+                            } label: { Image(systemName: "ellipsis.circle").font(.title2).foregroundStyle(.secondary) }
+                        }
+                        if let tab = tabs.first(where: { $0.id == activeTabID }) ?? tabs.first {
+                            MetricsView(session: tab.session, count: tabs.count)
+                        } else { Text("未连接").font(.caption).foregroundStyle(.secondary) }
+                        Divider()
                         Button {
-                            editingHost = SSHHost()
+                            if let tab = tabs.first(where: { $0.id == activeTabID }) ?? tabs.first {
+                                activeTabID = tab.id; page = .terminal
+                            } else { connect(host) }
                         } label: {
-                            Label("新增", systemImage: "plus")
+                            HStack {
+                                Text(tabs.isEmpty ? "连接服务器" : "进入终端"); Spacer(); Image(systemName: "chevron.right")
+                            }.font(.subheadline.weight(.medium))
                         }
-                    }
-                    if hosts.isEmpty {
-                        ContentUnavailableView("还没有服务器", systemImage: "server.rack", description: Text("点击新增，保存 VPS 连接信息"))
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 8) {
-                                ForEach(hosts) { host in
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "server.rack")
-                                            .font(.title3)
-                                            .foregroundStyle(selectedID == host.id ? Color.blue : Color.secondary)
-                                            .frame(width: 30)
-                                        Button {
-                                            select(host)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(host.displayName).font(.headline)
-                                                    .foregroundStyle(.primary)
-                                                Text("\(host.address):\(host.port) · \(host.username)")
-                                                    .font(.caption.monospaced())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                        .buttonStyle(.plain)
-                                        if selectedID == host.id {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.blue)
-                                        }
-                                        Menu {
-                                            Button("编辑", systemImage: "pencil") { editingHost = host }
-                                            Button("复制主机信息", systemImage: "doc.on.doc") {
-                                                UIPasteboard.general.string = "\(host.username)@\(host.address):\(host.port)"
-                                            }
-                                            Button("上移", systemImage: "arrow.up") { move(host, offset: -1) }
-                                            Button("下移", systemImage: "arrow.down") { move(host, offset: 1) }
-                                            Button("删除", systemImage: "trash", role: .destructive) {
-                                                pendingDeleteID = host.id
-                                                showDeleteConfirmation = true
-                                            }
-                                        } label: {
-                                            Image(systemName: "ellipsis")
-                                                .font(.headline)
-                                                .frame(width: 38, height: 38)
-                                                .background(.thinMaterial, in: Circle())
-                                        }
-                                        .accessibilityLabel("管理 \(host.displayName)")
-                                    }
-                                    .padding(14)
-                                    .background(selectedID == host.id ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.06))
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                                }
-                            }
-                        }
-                        .frame(maxHeight: 290)
-                        if let selectedHost {
-                            Button {
-                                connect(selectedHost)
-                            } label: {
-                                Label(connecting ? "连接中…" : "连接 \(selectedHost.displayName)", systemImage: "link")
-                                    .font(.headline)
-                                    .frame(minWidth: 180)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(connecting || selectedHost.address.isEmpty)
-                        }
-                    }
-                } else {
-                    HStack {
-                        Image(systemName: "server.rack").foregroundStyle(.secondary)
-                        Text(sessions.first(where: { $0.id == activeTabID })?.host.displayName ?? "服务器").font(.subheadline)
-                        Spacer()
-                        Menu {
-                            ForEach(hosts) { host in
-                                Button {
-                                    connect(host)
-                                } label: {
-                                    Label("\(host.displayName) · \(host.address)", systemImage: "server.rack")
-                                }
-                            }
-                        } label: { Image(systemName: "plus") }
-                        .disabled(connecting || sessions.count >= 5)
-                        .accessibilityLabel("新建会话")
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(sessions) { tab in
-                                HStack(spacing: 8) {
-                                    Button("\(tab.host.displayName) · \(tab.number)") { activeTabID = tab.id }
-                                        .buttonStyle(.plain)
-                                    Button { close(tab) } label: {
-                                        Image(systemName: "xmark").font(.caption)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("关闭终端 \(tab.number)")
-                                }
-                                .padding(10)
-                                .background(activeTabID == tab.id ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.08))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
+                    }.padding(16).background(.background, in: RoundedRectangle(cornerRadius: 18))
                 }
-
-                if let tab = sessions.first(where: { $0.id == activeTabID }) {
-                    TerminalPane(tab: tab).id(tab.id)
-                } else {
-                    Text("SSH 命令输出将显示在这里")
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(.green)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .background(Color(red: 0.07, green: 0.09, blue: 0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-            }
-            .padding()
-            .navigationTitle("MySSH")
-            .onAppear {
-                if selectedID == nil {
-                    if let last = UserDefaults.standard.string(forKey: "ssh.lastHostID"),
-                       let id = UUID(uuidString: last),
-                       hosts.contains(where: { $0.id == id }) {
-                        selectedID = id
-                    } else {
-                        selectedID = hosts.first?.id
-                    }
-                }
-            }
+            }.padding()
+        }.background(Color(uiColor: .systemGroupedBackground)).navigationTitle("MySSH")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("清屏") { sessions.first(where: { $0.id == activeTabID })?.session.clear() }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { editingHost = SSHHost() } label: { Image(systemName: "plus") }
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
-            .confirmationDialog("删除这台服务器？", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
-                Button("删除服务器", role: .destructive) {
-                    if let id = pendingDeleteID { deleteHost(id) }
+    }
+    private var terminalPage: some View {
+        VStack(spacing: 8) {
+            if sessions.isEmpty { ContentUnavailableView("尚无终端", systemImage: "terminal", description: Text("点击 + 选择服务器")) }
+            else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(sessions) { tab in
+                            SessionTag(tab: tab, selected: activeTabID == tab.id, activate: { activeTabID = tab.id }, close: { close(tab) })
+                        }
+                    }.padding(.horizontal, 10)
+                }
+                if let tab = active {
+                    TerminalPane(tab: tab, fontSize: fontSize, shortcuts: (builtIns + shortcuts).filter { $0.hostID == nil || $0.hostID == tab.host.id }, reconnect: { reconnect(tab) })
+                        .id(tab.id).padding(.horizontal, 10)
                 }
             }
-            .alert("未保存 SSH 密码", isPresented: $missingPassword) {
-                Button("去编辑") { editingHost = passwordHost }
-                Button("取消", role: .cancel) { }
-            } message: {
-                Text("请在服务器配置中填写并保存密码。")
-            }
-            .sheet(item: $editingHost) { host in
-                HostEditor(host: host, onSave: { updated, secret in
-                    if let index = hosts.firstIndex(where: { $0.id == updated.id }) {
-                        hosts[index] = updated
-                    } else {
-                        hosts.append(updated)
+        }.navigationTitle("终端").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button { page = .servers } label: { Label("服务器", systemImage: "chevron.left") } }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(hosts) { host in Button(host.displayName, systemImage: "server.rack") { connect(host) } }
+                        Button("新增服务器") { editingHost = SSHHost() }
+                    } label: { Image(systemName: "plus") }.disabled(sessions.count >= 5)
+                    Button("清屏") { active?.session.clear() }
+                }
+            }.toolbar(sessions.isEmpty ? .visible : .hidden, for: .tabBar)
+    }
+    private var shortcutPage: some View {
+        List {
+            Section("系统管理") {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    ForEach(builtIns) { item in
+                        Button { fill(item) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Image(systemName: "terminal").foregroundStyle(.blue)
+                                Text(item.title).font(.headline).foregroundStyle(.primary)
+                                Text(item.command).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }.buttonStyle(.plain)
                     }
-                    SSHHostStore.save(hosts)
-                    _ = SSHPasswordStore.save(secret, account: updated.credentialAccount)
-                    select(updated)
-                    editingHost = nil
-                }, onDelete: {
-                    hosts.removeAll(where: { $0.id == host.id })
-                    SSHHostStore.save(hosts)
-                    _ = SSHPasswordStore.save("", account: host.credentialAccount)
-                    selectedID = nil
-                    if let first = hosts.first { select(first) }
-                    editingHost = nil
-                }, onCancel: { editingHost = nil })
+                }.listRowBackground(Color.clear)
             }
+            Section("我的命令") {
+                if shortcuts.isEmpty { Text("点击 + 保存常用命令或多行脚本").foregroundStyle(.secondary) }
+                ForEach(shortcuts) { item in
+                    Button { fill(item) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.title).foregroundStyle(.primary)
+                            Text(item.command).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
+                            if let id = item.hostID { Text(hosts.first { $0.id == id }?.displayName ?? "已删除主机").font(.caption2).foregroundStyle(.secondary) }
+                        }
+                    }.swipeActions {
+                        Button("删除", role: .destructive) { shortcuts.removeAll { $0.id == item.id }; saveShortcuts() }
+                        Button("编辑") { editingShortcut = item }.tint(.blue)
+                    }
+                }
+            }
+        }.navigationTitle("快捷命令").toolbar {
+            ToolbarItem(placement: .topBarTrailing) { Button { editingShortcut = Shortcut(title: "", command: "") } label: { Image(systemName: "plus") } }
         }
     }
-
-    private func move(_ host: SSHHost, offset: Int) {
-        guard let index = hosts.firstIndex(where: { $0.id == host.id }),
-              hosts.indices.contains(index + offset) else { return }
-        hosts.swapAt(index, index + offset)
-        SSHHostStore.save(hosts)
+    private func notify(_ text: String) { message = text; showAlert = true }
+    private func saveShortcuts() {
+        if let data = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(data, forKey: "myssh.shortcuts.v2") }
     }
-
-    private func deleteHost(_ id: UUID) {
-        hosts.removeAll(where: { $0.id == id })
-        SSHHostStore.save(hosts)
-        _ = SSHPasswordStore.save("", account: id.uuidString)
-        if selectedID == id {
-            selectedID = nil
-            if let first = hosts.first { select(first) }
-        }
+    private func fill(_ item: Shortcut) {
+        guard let tab = active, item.hostID == nil || item.hostID == tab.host.id else { notify("请先选择对应服务器的终端。"); return }
+        guard tab.draft.isEmpty else { notify("当前终端有未执行的草稿，请先处理。"); return }
+        tab.draft = item.command; page = .terminal
     }
-
-    private func select(_ host: SSHHost) {
-        selectedID = host.id
-        UserDefaults.standard.set(host.id.uuidString, forKey: "ssh.lastHostID")
+    private func move(_ host: SSHHost, _ delta: Int) {
+        guard let i = hosts.firstIndex(where: { $0.id == host.id }), hosts.indices.contains(i + delta) else { return }
+        hosts.swapAt(i, i + delta); SSHHostStore.save(hosts)
     }
-
     private func connect(_ host: SSHHost) {
-        guard !connecting, sessions.count < 5,
-              let port = Int(host.port), (1...65535).contains(port) else { return }
-        let savedPassword = SSHPasswordStore.load(account: host.credentialAccount)
-        guard !savedPassword.isEmpty else {
-            passwordHost = host
-            missingPassword = true
-            return
-        }
+        guard sessions.count < 5, let port = Int(host.port), (1...65535).contains(port) else { notify("会话数已达上限或端口无效。"); return }
+        let password = SSHPasswordStore.load(account: host.credentialAccount)
+        guard !password.isEmpty else { passwordHost = host; notify("请先保存 SSH 密码。"); return }
         let tab = TerminalTab(host: host, number: (sessions.map(\.number).max() ?? 0) + 1)
-        sessions.append(tab)
-        activeTabID = tab.id
-        connecting = true
-        Task {
-            await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines),
-                                      port: port, user: host.username, password: savedPassword)
-            connecting = false
-        }
+        sessions.append(tab); activeTabID = tab.id; page = .terminal
+        Task { await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password) }
     }
-
+    private func reconnect(_ tab: TerminalTab) {
+        guard !tab.session.busy, let port = Int(tab.host.port) else { return }
+        let password = SSHPasswordStore.load(account: tab.host.credentialAccount)
+        guard !password.isEmpty else { passwordHost = tab.host; notify("请先保存 SSH 密码。"); return }
+        Task { await tab.session.connect(host: tab.host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: tab.host.username, password: password) }
+    }
     private func close(_ tab: TerminalTab) {
-        guard !tab.session.busy else { return }
+        guard !tab.session.busy else { notify("会话正在执行或连接，请等待结束。"); return }
         Task {
-            await tab.session.disconnect()
-            sessions.removeAll { $0.id == tab.id }
+            await tab.session.disconnect(); sessions.removeAll { $0.id == tab.id }
             if activeTabID == tab.id { activeTabID = sessions.last?.id }
         }
     }
 }
 
-@MainActor
-private final class TerminalTab: Identifiable {
-    let id = UUID()
-    let number: Int
-    let host: SSHHost
-    let session = SSHSession()
-    var draft = ""
-    init(host: SSHHost, number: Int) {
-        self.host = host
-        self.number = number
+private struct MetricsView: View {
+    @ObservedObject var session: SSHSession
+    let count: Int
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(count) 个会话 · \(session.connected ? "已连接" : session.busy ? "连接中" : "未连接")").font(.caption)
+                    .foregroundStyle(session.connected ? Color.green : Color.secondary)
+                Spacer()
+                Button { Task { await session.refreshMetrics() } } label: { Image(systemName: "arrow.clockwise") }.disabled(!session.connected || session.busy)
+            }
+            if let m = session.metrics {
+                HStack(spacing: 16) { meter("CPU", m.cpu); meter("内存", m.memory); meter("磁盘 /", m.disk) }
+                Text("采集于 \(m.timestamp.formatted(date: .omitted, time: .standard)) · 非实时").font(.caption2).foregroundStyle(.secondary)
+            } else { Text("点击刷新获取 Linux 资源状态").font(.caption).foregroundStyle(.secondary) }
+            if !session.metricError.isEmpty { Text(session.metricError).font(.caption2).foregroundStyle(.orange) }
+        }
+    }
+    private func meter(_ name: String, _ v: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.caption).foregroundStyle(.secondary)
+            Text("\(Int(v.rounded()))%").font(.headline.monospacedDigit())
+            ProgressView(value: v, total: 100).tint(v >= 90 ? .orange : .blue)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SessionTag: View {
+    let tab: TerminalTab
+    @ObservedObject var session: SSHSession
+    let selected: Bool
+    let activate: () -> Void
+    let close: () -> Void
+    init(tab: TerminalTab, selected: Bool, activate: @escaping () -> Void, close: @escaping () -> Void) {
+        self.tab = tab; self.selected = selected; self.activate = activate; self.close = close
+        _session = ObservedObject(wrappedValue: tab.session)
+    }
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: activate) {
+                HStack(spacing: 5) {
+                    Circle().fill(session.busy ? Color.orange : session.connected ? Color.green : Color.gray).frame(width: 7, height: 7)
+                    Text("\(tab.host.displayName) · \(tab.number)").font(.subheadline.weight(.medium))
+                }
+            }.buttonStyle(.plain)
+            Button(action: close) { Image(systemName: "xmark").font(.caption) }.buttonStyle(.plain)
+        }.padding(10).background(selected ? Color.blue.opacity(0.16) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
     }
 }
 
 private struct TerminalPane: View {
-    let tab: TerminalTab
-    @ObservedObject private var session: SSHSession
-    @State private var command: String
-    @FocusState private var commandFocused: Bool
-
-    init(tab: TerminalTab) {
-        self.tab = tab
-        _session = ObservedObject(wrappedValue: tab.session)
-        _command = State(initialValue: tab.draft)
+    @ObservedObject var tab: TerminalTab
+    @ObservedObject var session: SSHSession
+    let fontSize: Double
+    let shortcuts: [Shortcut]
+    let reconnect: () -> Void
+    @FocusState private var focused: Bool
+    @State private var editor = false
+    @State private var history = false
+    @State private var searching = false
+    @State private var search = ""
+    @State private var collapsed: Set<UUID> = []
+    @State private var replacement = ""
+    @State private var confirmReplace = false
+    init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void) {
+        _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
+        self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect
     }
-
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
+            HStack {
+                Text("\(tab.host.username)@\(tab.host.address):\(tab.host.port)").font(.caption.monospaced()).lineLimit(1)
+                Spacer()
+                if session.busy { ProgressView().controlSize(.small) }
+                Text(session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
+                Button("重连", action: reconnect).font(.caption).disabled(session.busy)
+            }
+            if searching { TextField("搜索命令及输出", text: $search).textFieldStyle(.roundedBorder) }
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(session.log.isEmpty ? "SSH 命令输出将显示在这里" : session.log)
-                        .font(.system(size: 13, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                    Color.clear.frame(height: 1).id("end")
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { commandFocused = false }
-                .padding(12)
-                .background(Color(red: 0.07, green: 0.09, blue: 0.12))
-                .foregroundStyle(.green)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .onChange(of: session.log) { proxy.scrollTo("end", anchor: .bottom) }
-                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        Text(session.log.isEmpty ? "SSH 终端" : session.log).font(.caption.monospaced()).foregroundStyle(.gray)
+                        ForEach(session.records.filter { search.isEmpty || ($0.command + $0.output + $0.errors).localizedCaseInsensitiveContains(search) }) { record in
+                            recordView(record)
+                        }
+                        Color.clear.frame(height: 1).id("end")
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                }.background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 12))
+                    .onChange(of: session.records.count) { if search.isEmpty { proxy.scrollTo("end", anchor: .bottom) } }
+                    .onChange(of: session.busy) { if search.isEmpty { proxy.scrollTo("end", anchor: .bottom) } }
+                    .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
-            if session.connected {
-                HStack {
-                    ZStack(alignment: .topLeading) {
-                        if command.isEmpty {
-                            Text("点击输入命令").foregroundStyle(.secondary)
-                                .padding(.horizontal, 9).padding(.vertical, 8)
-                                .allowsHitTesting(false)
+            HStack(spacing: 18) {
+                Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
+                Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
+                Button { if let text = UIPasteboard.general.string { tab.draft += text } } label: { Image(systemName: "clipboard") }
+                Spacer()
+                Button { searching.toggle(); if !searching { search = "" } } label: { Image(systemName: "magnifyingglass") }
+                Button { focused = false; editor = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+            }.foregroundStyle(.secondary).padding(.horizontal, 6)
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    TextEditor(text: $tab.draft).font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().scrollContentBackground(.hidden).focused($focused)
+                        .frame(height: CGFloat(min(6, max(1, tab.draft.components(separatedBy: .newlines).count))) * 22 + 16)
+                        .overlay(alignment: .topLeading) {
+                            if tab.draft.isEmpty { Text("输入 Shell 命令").foregroundStyle(.secondary).padding(8).allowsHitTesting(false) }
                         }
-                        TextEditor(text: $command)
-                            .scrollContentBackground(.hidden)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($commandFocused)
-                            .padding(.horizontal, 4)
-                    }
-                    .font(.system(.body, design: .monospaced))
-                    .frame(height: CGFloat(min(6, max(1, command.components(separatedBy: .newlines).count))) * 22 + 18)
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
-                    if !command.isEmpty {
-                        Button {
-                            command = ""
-                            tab.draft = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .accessibilityLabel("清空命令")
-                    }
-                    Button("执行") {
-                        guard !session.busy else { return }
-                        let value = command
-                        command = ""
-                        tab.draft = ""
-                        commandFocused = false
-                        Task { await session.run(value) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(session.busy || command.isEmpty)
+                    if !tab.draft.isEmpty { Text("\(tab.draft.components(separatedBy: .newlines).count) 行").font(.caption2).foregroundStyle(.secondary).padding(.leading, 8) }
+                }.padding(3).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.secondary.opacity(0.25)))
+                if !tab.draft.isEmpty {
+                    Button { tab.draft = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.accessibilityLabel("清空命令").padding(.bottom, 9)
                 }
-                .onChange(of: command) { tab.draft = command }
+                Button("执行") {
+                    guard session.connected, !session.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    let command = tab.draft
+                    tab.remember(command); tab.draft = ""; focused = false
+                    Task { await session.run(command) }
+                }.buttonStyle(.borderedProminent).disabled(!session.connected || session.busy || tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(.bottom, 6)
+            .sheet(isPresented: $history) {
+                NavigationStack {
+                    List {
+                        if tab.history.isEmpty { Text("暂无当前会话历史").foregroundStyle(.secondary) }
+                        ForEach(tab.history, id: \.self) { command in
+                            Button { history = false; fill(command) } label: { Text(command).font(.system(.body, design: .monospaced)).lineLimit(5).foregroundStyle(.primary) }
+                        }
+                    }.navigationTitle("历史命令").toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { history = false } } }
+                }
+            }
+            .fullScreenCover(isPresented: $editor) {
+                ScriptEditor(command: tab.draft, complete: { tab.draft = $0; editor = false }, cancel: { editor = false })
+            }
+            .confirmationDialog("替换当前命令草稿？", isPresented: $confirmReplace, titleVisibility: .visible) {
+                Button("替换", role: .destructive) { tab.draft = replacement }
+            }
+    }
+    private func fill(_ command: String) {
+        if tab.draft.isEmpty { tab.draft = command } else { replacement = command; confirmReplace = true }
+    }
+    private func recordView(_ record: CommandRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(record.started.formatted(date: .omitted, time: .standard)).font(.caption2).foregroundStyle(.gray)
+                Spacer()
+                Menu {
+                    Button("复制命令") { UIPasteboard.general.string = record.command }
+                    Button("复制结果") { UIPasteboard.general.string = record.output + "\n" + record.errors }
+                    Button("重新填入") { fill(record.command) }
+                    Button(collapsed.contains(record.id) ? "展开输出" : "折叠输出") {
+                        if collapsed.contains(record.id) { collapsed.remove(record.id) } else { collapsed.insert(record.id) }
+                    }
+                } label: { Image(systemName: "ellipsis").foregroundStyle(.gray) }
+            }
+            Text("$ " + record.command).foregroundStyle(Color(red: 0.4, green: 0.87, blue: 0.58)).textSelection(.enabled)
+            if !collapsed.contains(record.id) {
+                if !record.output.isEmpty { Text(record.output).foregroundStyle(Color(white: 0.9)).textSelection(.enabled) }
+                if !record.errors.isEmpty { Text(record.errors).foregroundStyle(.orange).textSelection(.enabled) }
+            }
+            HStack {
+                Text(record.status)
+                if let t = record.elapsed { Text(String(format: "· %.2fs", t)) }
+            }.font(.caption).foregroundStyle(record.tone == 1 ? Color.green : record.tone == 2 ? Color.red : record.tone == 3 ? Color.orange : Color.gray)
+            Divider().overlay(Color.white.opacity(0.12))
+        }.font(.system(size: fontSize, design: .monospaced))
+    }
+}
+
+private struct ScriptEditor: View {
+    @State var command: String
+    let complete: (String) -> Void
+    let cancel: () -> Void
+    var body: some View {
+        NavigationStack {
+            VStack {
+                TextEditor(text: $command).font(.system(.body, design: .monospaced)).textInputAutocapitalization(.never).autocorrectionDisabled()
+                HStack {
+                    Text("\(command.components(separatedBy: .newlines).count) 行").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("粘贴") { if let text = UIPasteboard.general.string { command += text } }
+                    Button("清空", role: .destructive) { command = "" }
+                }.padding()
+            }.navigationTitle("脚本编辑器").navigationBarTitleDisplayMode(.inline).toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消", action: cancel) }
+                ToolbarItem(placement: .confirmationAction) { Button("填入终端") { complete(command) } }
+            }
+        }
+    }
+}
+
+private struct ShortcutEditor: View {
+    @State var item: Shortcut
+    let hosts: [SSHHost]
+    let save: (Shortcut) -> Void
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("名称", text: $item.title)
+                Picker("适用服务器", selection: $item.hostID) {
+                    Text("所有服务器").tag(UUID?.none)
+                    ForEach(hosts) { host in Text(host.displayName).tag(Optional(host.id)) }
+                }
+                Section("命令或脚本") {
+                    TextEditor(text: $item.command).font(.system(.body, design: .monospaced)).textInputAutocapitalization(.never).autocorrectionDisabled().frame(minHeight: 180)
+                    Text("快捷命令只填入草稿，不自动执行。").font(.caption).foregroundStyle(.secondary)
+                }
+            }.navigationTitle("编辑快捷命令").toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { save(item) }.disabled(item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || item.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
             }
         }
     }
