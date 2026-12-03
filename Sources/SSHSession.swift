@@ -31,6 +31,7 @@ final class SSHSession: ObservableObject {
     @Published private(set) var metricError = ""
     @Published private(set) var connected = false
     @Published private(set) var busy = false
+    @Published private(set) var hostKeyChallenge: HostKeyChallenge?
     private var client: SSHClient?
 
     func connect(host: String, port: Int, user: String, password: String, hostPublicKey: String? = nil, authMode: String? = nil) async {
@@ -46,11 +47,18 @@ final class SSHSession: ObservableObject {
             connected = false
             try? await previous.close()
         }
+        hostKeyChallenge = nil
+        let endpoint = HostKeyStore.endpoint(host: host, port: port)
+        let explicitKey = hostPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let savedKey = explicitKey.isEmpty ? HostKeyStore.load(endpoint) : explicitKey
+        let verifier: KnownHostValidator
+        do { verifier = try KnownHostValidator(endpoint: endpoint, knownKey: savedKey) }
+        catch {
+            log = "服务器公钥格式无效，请检查配置"
+            return
+        }
         do {
-            let validator: SSHHostKeyValidator
-            if let key = hostPublicKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                validator = .trustedKeys([try NIOSSHPublicKey(openSSHPublicKey: key.trimmingCharacters(in: .whitespacesAndNewlines))])
-            } else { validator = .acceptAnything() }
+            let validator = SSHHostKeyValidator.custom(verifier)
             let auth: SSHAuthenticationMethod
             if authMode == "key" {
                 if let key = try? Curve25519.Signing.PrivateKey(sshEd25519: password) {
@@ -68,6 +76,7 @@ final class SSHSession: ObservableObject {
             )
             client = newClient
             connected = true
+            if !explicitKey.isEmpty { HostKeyStore.save(explicitKey, endpoint: endpoint) }
             let identity = ObjectIdentifier(newClient)
             newClient.onDisconnect { [weak self] in
                 Task { @MainActor in
@@ -80,8 +89,22 @@ final class SSHSession: ObservableObject {
         } catch {
             connected = false
             client = nil
-            log += "连接失败：\(error.localizedDescription)\n"
+            if let challenge = verifier.challenge {
+                hostKeyChallenge = challenge
+                log = challenge.changed ? "服务器公钥与已保存公钥不一致，已阻止连接" : "等待首次确认服务器公钥（尚未认证）"
+            } else { log += "连接失败：\(error.localizedDescription)\n" }
         }
+    }
+
+    func trustFirstHostKey() -> Bool {
+        guard !busy, let challenge = hostKeyChallenge, !challenge.changed else { return false }
+        guard HostKeyStore.trustIfNew(challenge.key, endpoint: challenge.endpoint) else {
+            hostKeyChallenge = nil
+            log = "服务器身份记录已变化，请重新连接核对"
+            return false
+        }
+        hostKeyChallenge = nil
+        return true
     }
 
     func run(_ command: String) async {
@@ -114,10 +137,23 @@ final class SSHSession: ObservableObject {
                 }
                 if Date().timeIntervalSince(last) > 0.15 { refresh(); last = Date() }
             }
-            records[i].status = "SSH 输出流正常结束"
-            records[i].tone = 1
+            if self.client === client, client.isConnected, connected {
+                records[i].status = "命令正常结束（输出流）"
+                records[i].tone = 1
+            } else {
+                records[i].status = "执行结果未知：连接已断开，请核实服务器状态"
+                records[i].tone = 3
+            }
         } catch let error as SSHClient.CommandFailed {
-            records[i].status = "非零退出码 \(error.exitCode)；部分操作仍可能已完成"
+            let stderr = String(decoding: err, as: UTF8.self)
+            switch error.exitCode {
+            case 127 where stderr.localizedCaseInsensitiveContains("command not found"):
+                records[i].status = "命令不存在（127）"
+            case 126:
+                records[i].status = "命令无法执行（126）"
+            default:
+                records[i].status = "命令异常退出（\(error.exitCode)）；部分操作仍可能已完成"
+            }
             records[i].tone = 2
         } catch {
             records[i].status = "执行结果未知：\(error.localizedDescription)；请核实，不自动重试"
