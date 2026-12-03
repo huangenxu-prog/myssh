@@ -6,7 +6,7 @@ extension SSHHost {
     }
 }
 
-private enum Page: Hashable { case servers, shortcuts, settings }
+private enum Page: Hashable { case servers, terminal, shortcuts }
 
 private struct Shortcut: Identifiable, Codable {
     var id = UUID()
@@ -52,7 +52,7 @@ struct ContentView: View {
     @AppStorage("myssh.appearance") private var appearance = "system"
     @AppStorage("myssh.fontSize") private var fontSize = 13.0
     @AppStorage("myssh.persistHistory") private var persistHistory = false
-    @State private var showTerminal = false
+    @State private var showSettings = false
     @State private var pendingShortcut: Shortcut?
     @State private var chooseShortcutHost = false
     @Environment(\.scenePhase) private var scenePhase
@@ -68,10 +68,10 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $page) {
             NavigationStack {
-                serverPage.navigationDestination(isPresented: $showTerminal) { terminalPage }
+                serverPage.navigationDestination(isPresented: $showSettings) { settingsPage }
             }.tabItem { Label("服务器", systemImage: "server.rack") }.tag(Page.servers)
+            NavigationStack { terminalPage }.tabItem { Label("终端", systemImage: "terminal") }.tag(Page.terminal)
             NavigationStack { shortcutPage }.tabItem { Label("快捷命令", systemImage: "bolt") }.tag(Page.shortcuts)
-            NavigationStack { settingsPage }.tabItem { Label("设置", systemImage: "gearshape") }.tag(Page.settings)
         }
         .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         .onAppear {
@@ -137,7 +137,7 @@ struct ContentView: View {
                     if let data = try? JSONEncoder().encode(hosts) { UIPasteboard.general.string = String(decoding: data, as: UTF8.self) }
                 }
             }.font(.footnote).foregroundStyle(.secondary)
-        }.navigationTitle("设置")
+        }.navigationTitle("设置").toolbar(.hidden, for: .tabBar)
     }
     private var serverPage: some View {
         ScrollView {
@@ -192,6 +192,8 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { editingHost = SSHHost() } label: { Image(systemName: "plus") }
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("设置")
                 }
             }
     }
@@ -219,7 +221,16 @@ struct ContentView: View {
                         Button("新增服务器") { editingHost = SSHHost() }
                     } label: { Image(systemName: "plus") }.disabled(sessions.count >= 5)
                 }
-            }.toolbar(.hidden, for: .tabBar)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onEnded { value in
+                        guard page == .terminal, value.startLocation.x <= 20,
+                              value.translation.width >= 70,
+                              value.translation.width > abs(value.translation.height) * 1.5 else { return }
+                        page = .servers
+                    }
+            )
     }
     private var shortcutPage: some View {
         List {
@@ -262,8 +273,7 @@ struct ContentView: View {
     }
     private func show(_ tab: TerminalTab) {
         activeTabID = tab.id
-        page = .servers
-        showTerminal = true
+        page = .terminal
     }
     private func open(_ host: SSHHost, command: String? = nil) {
         let matching = sessions.filter { $0.host.id == host.id }
@@ -316,7 +326,6 @@ struct ContentView: View {
         Task {
             await tab.session.disconnect(); sessions.removeAll { $0.id == tab.id }
             if activeTabID == tab.id { activeTabID = sessions.last?.id }
-            if sessions.isEmpty { showTerminal = false }
         }
     }
 }
