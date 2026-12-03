@@ -2,6 +2,8 @@ import Foundation
 import Combine
 import Citadel
 import NIOCore
+import NIOSSH
+import Crypto
 
 struct CommandRecord: Identifiable {
     let id = UUID()
@@ -31,7 +33,7 @@ final class SSHSession: ObservableObject {
     @Published private(set) var busy = false
     private var client: SSHClient?
 
-    func connect(host: String, port: Int, user: String, password: String) async {
+    func connect(host: String, port: Int, user: String, password: String, hostPublicKey: String? = nil, authMode: String? = nil) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
@@ -45,16 +47,35 @@ final class SSHSession: ObservableObject {
             try? await previous.close()
         }
         do {
-            // TODO: replace permissive host-key handling with TOFU fingerprint verification.
+            let validator: SSHHostKeyValidator
+            if let key = hostPublicKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                validator = .trustedKeys([try NIOSSHPublicKey(openSSHPublicKey: key.trimmingCharacters(in: .whitespacesAndNewlines))])
+            } else { validator = .acceptAnything() }
+            let auth: SSHAuthenticationMethod
+            if authMode == "key" {
+                if let key = try? Curve25519.Signing.PrivateKey(sshEd25519: password) {
+                    auth = .ed25519(username: user, privateKey: key)
+                } else {
+                    auth = .rsa(username: user, privateKey: try Insecure.RSA.PrivateKey(sshRsa: password))
+                }
+            } else { auth = .passwordBased(username: user, password: password) }
             let newClient = try await SSHClient.connect(
                 host: host,
                 port: port,
-                authenticationMethod: .passwordBased(username: user, password: password),
-                hostKeyValidator: .acceptAnything(),
+                authenticationMethod: auth,
+                hostKeyValidator: validator,
                 reconnect: .never
             )
             client = newClient
             connected = true
+            let identity = ObjectIdentifier(newClient)
+            newClient.onDisconnect { [weak self] in
+                Task { @MainActor in
+                    guard let self, let current = self.client, ObjectIdentifier(current) == identity else { return }
+                    self.connected = false
+                    self.log = "SSH 连接已中断，请重连；命令不会自动重发"
+                }
+            }
             log += "已连接 \(user)@\(host):\(port)\n"
         } catch {
             connected = false
@@ -138,6 +159,36 @@ final class SSHSession: ObservableObject {
         client = nil
         connected = false
         log += "连接已断开\n"
+    }
+
+    func stopCommand() async {
+        guard busy, let current = client else { return }
+        // Closing transport does not prove that a remote process has stopped.
+        client = nil
+        connected = false
+        try? await current.close()
+        log = "已关闭 SSH 连接；请核实远端命令是否仍在运行"
+    }
+
+    func interactive(_ perform: @escaping (TTYOutput, TTYStdinWriter) async throws -> Void) async throws {
+        guard connected, !busy, let client else { throw MySSHError.unavailable }
+        busy = true
+        defer { busy = false }
+        try await client.withPTY(
+            SSHChannelRequestEvent.PseudoTerminalRequest(
+                wantReply: true, term: "xterm-256color",
+                terminalCharacterWidth: 80, terminalRowHeight: 24,
+                terminalPixelWidth: 0, terminalPixelHeight: 0,
+                terminalModes: .init([.ECHO: 1])
+            ), perform: perform
+        )
+    }
+
+    func fileOperation<T>(_ perform: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
+        guard connected, !busy, let client else { throw MySSHError.unavailable }
+        busy = true
+        defer { busy = false }
+        return try await client.withSFTP(perform)
     }
 
     func clear() { guard !busy else { return }; records.removeAll(); log = "" }

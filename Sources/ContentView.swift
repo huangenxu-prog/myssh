@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension SSHHost {
+    var displayColor: Color {
+        switch colorName { case "orange": return .orange; case "green": return .green; case "purple": return .purple; default: return .blue }
+    }
+}
+
 private enum Page: Hashable { case servers, terminal, shortcuts }
 
 private struct Shortcut: Identifiable, Codable {
@@ -17,10 +23,15 @@ private final class TerminalTab: ObservableObject, Identifiable {
     let session = SSHSession()
     @Published var draft = ""
     @Published var history: [String] = []
-    init(host: SSHHost, number: Int) { self.host = host; self.number = number }
+    @AppStorage("myssh.persistHistory") private var persistHistory = false
+    init(host: SSHHost, number: Int) {
+        self.host = host; self.number = number
+        if UserDefaults.standard.bool(forKey: "myssh.persistHistory") { history = UserDefaults.standard.stringArray(forKey: "myssh.history." + host.id.uuidString) ?? [] }
+    }
     func remember(_ command: String) {
         history.removeAll { $0 == command }; history.insert(command, at: 0)
         if history.count > 50 { history.removeLast(history.count - 50) }
+        if persistHistory { UserDefaults.standard.set(history, forKey: "myssh.history." + host.id.uuidString) }
     }
 }
 
@@ -40,6 +51,12 @@ struct ContentView: View {
     @State private var editingShortcut: Shortcut?
     @AppStorage("myssh.appearance") private var appearance = "system"
     @AppStorage("myssh.fontSize") private var fontSize = 13.0
+    @AppStorage("myssh.persistHistory") private var persistHistory = false
+    @State private var backupText = ""
+    @State private var showBackup = false
+    @State private var securityHost: SSHHost?
+    @State private var showUnverified = false
+    @Environment(\.scenePhase) private var scenePhase
     private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
     private let builtIns = [
         Shortcut(title: "内存状态", command: "free -h"),
@@ -77,6 +94,11 @@ struct ContentView: View {
                 _ = SSHPasswordStore.save("", account: host.credentialAccount)
             }
         }
+        .confirmationDialog("未配置服务器公钥，无法验证服务器身份", isPresented: $showUnverified, titleVisibility: .visible) {
+            Button("编辑公钥") { editingHost = securityHost }
+            Button("本次连接（未经验证）", role: .destructive) { if let host = securityHost { connect(host, unverifiedConfirmed: true) } }
+            Button("取消", role: .cancel) {}
+        } message: { Text("建议通过云服务商控制台独立核对 SSH 主机公钥，以防中间人攻击。") }
         .alert("MySSH", isPresented: $showAlert) {
             if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
             Button("关闭", role: .cancel) { passwordHost = nil }
@@ -92,8 +114,16 @@ struct ContentView: View {
                         Text("\(Int(fontSize)) pt")
                     }
                     Section("安全") {
-                        Text("密码保存在系统钥匙串。主机指纹校验尚未启用，请仅连接可信服务器。")
-                        Text("历史命令仅保存在会话内存。快捷命令保存在本机，请勿保存明文密码或令牌。")
+                        Text("密码和私钥保存在系统钥匙串。建议在主机配置中填写经独立核实的服务器公钥。")
+                        Toggle("保存跨会话命令历史", isOn: $persistHistory)
+                        Text("默认不持久化命令历史。启用后历史保存在本机，请勿输入或保存明文令牌。")
+                        Button("清除已保存历史", role: .destructive) {
+                            for host in hosts { UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString) }
+                            for tab in sessions { tab.history = [] }
+                        }
+                        Button("导出主机配置（不含密码或私钥）") {
+                            if let data = try? JSONEncoder().encode(hosts) { UIPasteboard.general.string = String(decoding: data, as: UTF8.self) }
+                        }
                     }.font(.footnote).foregroundStyle(.secondary)
                 }.navigationTitle("设置")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showSettings = false } } }
@@ -115,7 +145,7 @@ struct ContentView: View {
                     let tabs = sessions.filter { $0.host.id == host.id }
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 12) {
-                            Image(systemName: "server.rack").font(.title2).foregroundStyle(.blue)
+                            Image(systemName: "server.rack").font(.title2).foregroundStyle(host.displayColor)
                                 .frame(width: 44, height: 44).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(host.displayName).font(.headline)
@@ -230,19 +260,22 @@ struct ContentView: View {
         guard let i = hosts.firstIndex(where: { $0.id == host.id }), hosts.indices.contains(i + delta) else { return }
         hosts.swapAt(i, i + delta); SSHHostStore.save(hosts)
     }
-    private func connect(_ host: SSHHost) {
+    private func connect(_ host: SSHHost, unverifiedConfirmed: Bool = false) {
+        if !unverifiedConfirmed && (host.hostPublicKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            securityHost = host; showUnverified = true; return
+        }
         guard sessions.count < 5, let port = Int(host.port), (1...65535).contains(port) else { notify("会话数已达上限或端口无效。"); return }
         let password = SSHPasswordStore.load(account: host.credentialAccount)
         guard !password.isEmpty else { passwordHost = host; notify("请先保存 SSH 密码。"); return }
         let tab = TerminalTab(host: host, number: (sessions.map(\.number).max() ?? 0) + 1)
         sessions.append(tab); activeTabID = tab.id; page = .terminal
-        Task { await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password) }
+        Task { await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password, hostPublicKey: host.hostPublicKey, authMode: host.authMode) }
     }
     private func reconnect(_ tab: TerminalTab) {
         guard !tab.session.busy, let port = Int(tab.host.port) else { return }
         let password = SSHPasswordStore.load(account: tab.host.credentialAccount)
         guard !password.isEmpty else { passwordHost = tab.host; notify("请先保存 SSH 密码。"); return }
-        Task { await tab.session.connect(host: tab.host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: tab.host.username, password: password) }
+        Task { await tab.session.connect(host: tab.host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: tab.host.username, password: password, hostPublicKey: tab.host.hostPublicKey, authMode: tab.host.authMode) }
     }
     private func close(_ tab: TerminalTab) {
         guard !tab.session.busy else { notify("会话正在执行或连接，请等待结束。"); return }
@@ -317,6 +350,9 @@ private struct TerminalPane: View {
     @State private var collapsed: Set<UUID> = []
     @State private var replacement = ""
     @State private var confirmReplace = false
+    @State private var showPTY = false
+    @State private var showFiles = false
+    @State private var confirmStop = false
     init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void) {
         _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
         self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect
@@ -329,6 +365,10 @@ private struct TerminalPane: View {
                 if session.busy { ProgressView().controlSize(.small) }
                 Text(session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
                 Button("重连", action: reconnect).font(.caption).disabled(session.busy)
+                Menu {
+                    Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }
+                    Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }
+                } label: { Image(systemName: "ellipsis.circle") }.disabled(!session.connected || session.busy)
             }
             if searching { TextField("搜索命令及输出", text: $search).textFieldStyle(.roundedBorder) }
             ScrollViewReader { proxy in
@@ -366,14 +406,23 @@ private struct TerminalPane: View {
                 if !tab.draft.isEmpty {
                     Button { tab.draft = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.accessibilityLabel("清空命令").padding(.bottom, 9)
                 }
+                if session.busy {
+                    Button("中止", role: .destructive) { confirmStop = true }.buttonStyle(.bordered)
+                } else {
                 Button("执行") {
                     guard session.connected, !session.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                     let command = tab.draft
                     tab.remember(command); tab.draft = ""; focused = false
                     Task { await session.run(command) }
                 }.buttonStyle(.borderedProminent).disabled(!session.connected || session.busy || tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }.padding(.bottom, 6)
+            .fullScreenCover(isPresented: $showPTY) { PTYScreen(session: session, host: tab.host.displayName) }
+            .sheet(isPresented: $showFiles) { RemoteFiles(session: session, host: tab.host.displayName) }
+            .confirmationDialog("关闭 SSH 连接以中止等待？", isPresented: $confirmStop, titleVisibility: .visible) {
+                Button("断开连接", role: .destructive) { Task { await session.stopCommand() } }
+            } message: { Text("远端进程可能继续运行，请重新连接后核实，不会自动重试。") }
             .sheet(isPresented: $history) {
                 NavigationStack {
                     List {
@@ -496,7 +545,25 @@ private struct HostEditor: View {
                 TextField("用户名", text: $host.username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("密码", text: $password)
+                Picker("认证方式", selection: Binding(get: { host.authMode ?? "password" }, set: { mode in
+                    if mode != host.authMode { password = "" }; host.authMode = mode
+                })) {
+                    Text("密码").tag("password")
+                    Text("OpenSSH 私钥").tag("key")
+                }
+                if host.authMode == "key" {
+                    TextEditor(text: $password).font(.caption.monospaced()).frame(minHeight: 120)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Text("粘贴未加密的 Ed25519 / RSA OpenSSH 私钥，保存在钥匙串。").font(.caption).foregroundStyle(.secondary)
+                } else { SecureField("密码", text: $password) }
+                Section("服务器身份验证") {
+                    TextEditor(text: Binding(get: { host.hostPublicKey ?? "" }, set: { host.hostPublicKey = $0 }))
+                        .font(.caption.monospaced()).frame(minHeight: 70).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Text("填入从云控制台核实的 SSH 主机公钥（类型 + Base64），不是登录私钥。留空时连接前提示风险。").font(.caption).foregroundStyle(.secondary)
+                }
+                Picker("标识颜色", selection: Binding(get: { host.colorName ?? "blue" }, set: { host.colorName = $0 })) {
+                    Text("蓝色").tag("blue"); Text("橙色").tag("orange"); Text("绿色").tag("green"); Text("紫色").tag("purple")
+                }
                 if !host.address.isEmpty {
                     Button("删除此服务器", role: .destructive, action: onDelete)
                 }

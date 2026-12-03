@@ -6,6 +6,9 @@ struct SSHHost: Codable, Identifiable, Equatable {
     var address: String
     var port: String
     var username: String
+    var hostPublicKey: String? = nil
+    var authMode: String? = nil
+    var colorName: String? = nil
 
     init(id: UUID = UUID(), name: String = "", address: String = "", port: String = "22", username: String = "root") {
         self.id = id
