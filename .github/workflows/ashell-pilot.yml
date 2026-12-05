@@ -39,11 +39,11 @@ jobs:
         working-directory: upstream
         run: |
           # Upstream 681a583 points at an unavailable gitlink f0357c2.
-          # 1450910 is the preceding a-Shell gitlink change, available in the configured fork.
+          # Verified descendant of the previous gitlink, includes link-tap APIs (PR #6).
           test "$(git ls-tree HEAD SwiftTerm | awk '{print $3}')" = f0357c2216e062312176b38d795d494fca6a283d
-          git update-index --cacheinfo 160000,138aba4ac90c434ed05328a30f64a93070464c80,SwiftTerm
+          git update-index --cacheinfo 160000,6cc998574dffaa79596f999da222adc62fe4fe6f,SwiftTerm
           git submodule update --init -- SwiftTerm
-          test "$(git -C SwiftTerm rev-parse HEAD)" = 138aba4ac90c434ed05328a30f64a93070464c80
+          test "$(git -C SwiftTerm rev-parse HEAD)" = 6cc998574dffaa79596f999da222adc62fe4fe6f
           git diff --cached --submodule=short
       - name: Compile and link upstream device app
         working-directory: upstream
