@@ -4,6 +4,7 @@ on:
     branches: [rebuild/ashell-integration]
     paths:
       - 'Integration/**'
+      - 'Sources/**'
       - '.github/workflows/ashell-hybrid.yml'
   workflow_dispatch:
 permissions:
