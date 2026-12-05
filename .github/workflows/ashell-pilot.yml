@@ -1,4 +1,4 @@
-name: a-Shell upstream reproducibility pilot
+name: a-Shell upstream device compile pilot
 on:
   push:
     branches: [rebuild/ashell-integration]
@@ -35,16 +35,28 @@ jobs:
           xcodebuild -version
           git rev-parse HEAD
           uv run ci/build-app.py package --check
-      - name: Verify public build or full framework prerequisites
+      - name: Pin last available upstream SwiftTerm revision
+        working-directory: upstream
+        run: |
+          # Upstream 681a583 points at an unavailable gitlink f0357c2.
+          # 1450910 is the preceding a-Shell gitlink change, available in the configured fork.
+          test "$(git ls-tree HEAD SwiftTerm | awk '{print $3}')" = f0357c2216e062312176b38d795d494fca6a283d
+          git update-index --cacheinfo 160000,138aba4ac90c434ed05328a30f64a93070464c80,SwiftTerm
+          git submodule update --init -- SwiftTerm
+          test "$(git -C SwiftTerm rev-parse HEAD)" = 138aba4ac90c434ed05328a30f64a93070464c80
+          git diff --cached --submodule=short
+      - name: Compile and link upstream device app
         working-directory: upstream
         env:
           SCHEME: ${{ matrix.scheme }}
         run: |
-          if [ "$SCHEME" = a-Shell ]; then
-            uv run ci/build-app.py prepare "$SCHEME" device
-          else
-            uv run ci/build-app.py build "$SCHEME" device
-          fi
+          uv run ci/build-app.py build "$SCHEME" device
+          app=".build/app/$SCHEME-device/Build/Products/Debug-iphoneos/$SCHEME.app"
+          test -d "$app"
+          du -sh "$app"
+          plutil -p "$app/Info.plist" | head -60
+          find "$app/Frameworks" -maxdepth 1 -type d | sort
+          echo "Unsigned upstream build only; not a MySSH integration or runtime test."
       - name: Collect diagnostic summary
         if: always()
         run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/ashell-pilot-summary.md"

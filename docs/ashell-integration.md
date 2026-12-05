@@ -20,3 +20,6 @@ Use the upstream pinned CI driver on a separate checkout. Build the public noPyt
 
 ## License and security
 Main a-Shell project is BSD-3-Clause; preserve notices and audit each dependency independently. Review App Store rules and downloaded/interpreted code constraints separately. Verify maintainability and signing requirements. Do not modify main or stability/2.1 in this pilot.
+
+## Pilot round 1 — verified 2026-12-05
+Run 47491543373: noPython staging verified 37 framework inputs; full preparation verified 622 required inputs. noPython stopped at SwiftTerm checkout: f0357c2216e062312176b38d795d494fca6a283d not available in the configured holzschu fork. GitHub also did not resolve that revision in demrom or migueldeicaza forks. The preceding upstream a-Shell commit 1450910a13a464dc27f2e7a653b925d51b861582 pins 138aba4ac90c434ed05328a30f64a93070464c80, which resolves in holzschu/SwiftTerm and demrom/SwiftTerm. Round 2 replaces only the unavailable gitlink in the temporary upstream checkout, then attempts both device builds. This is a compatibility experiment, not exact reproduction of current master. No MySSH UI or production source changes.
