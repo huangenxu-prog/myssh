@@ -1,0 +1,33 @@
+name: MySSH 3.0 identity staging audit
+on:
+  push:
+    branches: [rebuild/ashell-integration]
+    paths:
+      - 'Packaging/**'
+      - '.github/workflows/ashell-identity-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: myssh
+      - uses: actions/checkout@v4
+        with:
+          repository: holzschu/a-shell
+          ref: 9d42fb6c7c12012274926a8eda7a29b3d3135c71
+          persist-credentials: false
+          path: upstream
+      - name: Stage original MySSH icon and namespace full app
+        run: |
+          python3 myssh/Packaging/stage-identity.py myssh upstream > identity-report.json
+          cat identity-report.json
+          git -C upstream diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: identity-report
+          path: identity-report.json
