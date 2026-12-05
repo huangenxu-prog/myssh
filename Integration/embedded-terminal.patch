@@ -1,0 +1,120 @@
+diff --git a/a-Shell/ContentView.swift b/a-Shell/ContentView.swift
+index e37b2191..3c308355 100644
+--- a/a-Shell/ContentView.swift
++++ b/a-Shell/ContentView.swift
+@@ -906,6 +906,9 @@ extension View {
+ }
+ 
+ final class ConfirmingTerminalView: TerminalView {
++    var localTabIsSelected = false
++    override var canBecomeFirstResponder: Bool { localTabIsSelected && super.canBecomeFirstResponder }
++
+     private var focusTap: UITapGestureRecognizer?
+ 
+     override init(frame: CGRect) {
+@@ -937,13 +940,8 @@ final class ConfirmingTerminalView: TerminalView {
+     }
+ 
+     override func paste(_ sender: Any?) {
+-        guard let scene = terminalDelegate as? SceneDelegate, let text = UIPasteboard.general.string else { super.paste(sender); return }
+-        if getTerminal().bracketedPasteMode || !text.contains(where: { $0.isNewline }) { super.paste(sender); return }
+-        scene.confirmPaste(text, intoTerminal: true) { [weak self] in self?.pasteConfirmed(sender) }
+-    }
+-
+-    private func pasteConfirmed(_ sender: Any?) {
+-        super.paste(sender)
++        guard let scene = terminalDelegate as? SceneDelegate, let text = UIPasteboard.general.string else { return }
++        scene.confirmPaste(text, intoTerminal: true)
+     }
+ }
+ 
+@@ -955,11 +953,13 @@ struct Termview : UIViewRepresentable {
+     }
+     
+     func makeUIView(context: Context) -> UIView {
+-        let edgeSwipe = UIScreenEdgePanGestureRecognizer(
+-            target: edgeSwipeTarget,
+-            action: #selector(EdgeSwipeTarget.handleRightEdgeSwipe(_:)))
+-        edgeSwipe.edges = .right
+-        view.addGestureRecognizer(edgeSwipe)
++        if view.gestureRecognizers?.contains(where: { $0.name == "local-terminal-edge" }) != true {
++            let swipe = UIScreenEdgePanGestureRecognizer(target: edgeSwipeTarget,
++                action: #selector(EdgeSwipeTarget.handleRightEdgeSwipe(_:)))
++            swipe.edges = .right
++            swipe.name = "local-terminal-edge"
++            view.addGestureRecognizer(swipe)
++        }
+ 
+         return TerminalContainerView(terminal: view)
+     }
+@@ -991,7 +991,7 @@ final class TerminalContainerView: UIView {
+     private var keyboardBottomConstraint: NSLayoutConstraint?
+     private var notificationBottomConstraint: NSLayoutConstraint?
+     private var keyboardViewport: TerminalKeyboardViewport?
+-    private var keyboardSnapshot: UIView?
++
+     private var keyboardFrame = CGRect.zero
+     private var keyboardGuideTop = CGFloat.nan
+     // With a hardware keyboard, iOS 27 posts no frame when the accessory appears and posts one taken mid-rotation on rotation: follow the guide until a software keyboard posts a frame.
+@@ -1119,45 +1119,10 @@ final class TerminalContainerView: UIView {
+     }
+ 
+     private func animateKeyboardChange(frame: CGRect, duration: Double, curve: UInt) {
+-        guard let viewport = keyboardViewport, let terminal = viewport.terminal else { return }
+-        let initialWidth = viewport.bounds.width
+-        let presentationOffset = terminal.layer.presentation()?.affineTransform().ty ?? 0
+-        self.layoutIfNeeded()
+-        let previousInset = self.notificationBottomConstraint?.constant
+-        self.keyboardFrame = frame
+-        self.insetFromGuide = false
+-        self.updateKeyboardInset()
+-        guard self.notificationBottomConstraint?.constant != previousInset else { return }
+-        let initialTopRow = terminal.getTerminal().getTopVisibleRow()
+-        let cellHeight = terminal.getOptimalFrameSize().height / CGFloat(max(1, terminal.getTerminal().rows))
+-        // The snapshot fills rows the resized terminal no longer covers; glyphs stay unscaled.
+-        let snapshot = self.snapshotView(afterScreenUpdates: false)
+-        snapshot?.frame = self.bounds
+-        snapshot?.isUserInteractionEnabled = false
+-        self.keyboardSnapshot?.removeFromSuperview()
+-        if let snapshot { viewport.insertSubview(snapshot, belowSubview: terminal) }
+-        self.keyboardSnapshot = snapshot
+-        UIView.animate(withDuration: duration, delay: 0, options: [UIView.AnimationOptions(rawValue: curve << 16), .beginFromCurrentState, .allowUserInteraction]) {
+-            self.layoutIfNeeded()
+-            guard viewport.bounds.width == initialWidth else {
+-                snapshot?.removeFromSuperview()
+-                if self.keyboardSnapshot === snapshot { self.keyboardSnapshot = nil }
+-                return
+-            }
+-            let rowOffset = -CGFloat(terminal.getTerminal().getTopVisibleRow() - initialTopRow) * cellHeight - presentationOffset
+-            UIView.performWithoutAnimation {
+-                terminal.transform = CGAffineTransform(translationX: 0, y: -rowOffset)
+-            }
+-            UIView.animate(withDuration: duration, delay: 0, options: [UIView.AnimationOptions(rawValue: curve << 16), .allowUserInteraction]) {
+-                terminal.transform = .identity
+-            }
+-            snapshot?.transform = CGAffineTransform(translationX: 0, y: rowOffset)
+-        } completion: { [weak self, weak snapshot] _ in
+-            snapshot?.removeFromSuperview()
+-            if self?.keyboardSnapshot === snapshot { self?.keyboardSnapshot = nil }
+-            // The accessory reaches its final frame only once the keyboard has settled.
+-            self?.updateKeyboardInset()
+-        }
++        keyboardFrame = frame
++        insetFromGuide = false
++        updateKeyboardInset()
++        setNeedsLayout()
+     }
+ 
+     private func updateKeyboardInset() {
+@@ -1538,10 +1503,7 @@ struct ContentView: View {
+                 $0.ignoresSafeArea(.container, edges: .bottom)
+             }
+         }
+-        // Read local state first so SwiftUI observes visibility while the global flag is false.
+-        .if(!(localShowWebView && showWebView)) {
+-            $0.ignoresSafeArea(.keyboard, edges: .bottom)
+-        }
++
+         .sheet(isPresented: $showingRemoteAccess, onDismiss: {
+             if restoresRemoteKeyboard { terminalview.view.becomeFirstResponder() }
+             restoresRemoteKeyboard = false

@@ -1,0 +1,28 @@
+name: PreviewAcceptance
+options:
+  bundleIdPrefix: test.myssh
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  GENERATE_INFOPLIST_FILE: YES
+targets:
+  Harness:
+    type: application
+    platform: iOS
+    sources: [Host]
+  Acceptance:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Harness
+    settings:
+      TEST_TARGET_NAME: Harness
+schemes:
+  Acceptance:
+    build:
+      targets:
+        Harness: all
+        Acceptance: [test]
+    test:
+      targets: [Acceptance]

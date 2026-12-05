@@ -1,4 +1,4 @@
-name: MySSH 3.0 hybrid full-runtime compile pilot
+name: MySSH 3.0 Preview 2 build and runtime checks
 on:
   push:
     branches: [rebuild/ashell-integration]
@@ -11,8 +11,18 @@ permissions:
   contents: read
 jobs:
   hybrid:
-    runs-on: macos-26-intel
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: device
+            runner: macos-26-intel
+            sdk: iphoneos
+          - platform: simulator
+            runner: macos-26
+            sdk: iphonesimulator
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -53,7 +63,7 @@ jobs:
                 settings = config.build_settings
                 settings["PRODUCT_BUNDLE_IDENTIFIER"] = base + suffix
                 settings["MARKETING_VERSION"] = "3.0"
-                settings["CURRENT_PROJECT_VERSION"] = "11"
+                settings["CURRENT_PROJECT_VERSION"] = "12"
                 settings["APP_GROUP_PREFIX"] = "com.huangenxu.myssh.preview"
                 settings["PRODUCT_BUNDLE_PREFIX"] = "com.huangenxu.myssh.preview"
                 if suffix.empty?
@@ -109,25 +119,34 @@ jobs:
       - name: Resolve packages and isolate diagnosed C struct tag
         working-directory: upstream
         run: |
-          xcodebuild -resolvePackageDependencies -project a-Shell.xcodeproj -scheme a-Shell -derivedDataPath .build/app/a-Shell-device
-          python3 ../myssh/Integration/namespace-crypto-tag.py .build/app/a-Shell-device/SourcePackages/checkouts
-          git -C .build/app/a-Shell-device/SourcePackages/checkouts/swift-crypto diff --stat
+          xcodebuild -resolvePackageDependencies -project a-Shell.xcodeproj -scheme a-Shell -derivedDataPath .build/app/a-Shell-${{ matrix.platform }}
+          python3 ../myssh/Integration/namespace-crypto-tag.py .build/app/a-Shell-${{ matrix.platform }}/SourcePackages/checkouts
+          git -C .build/app/a-Shell-${{ matrix.platform }}/SourcePackages/checkouts/swift-crypto diff --stat
       - name: Compile hybrid device target
         working-directory: upstream
-        run: uv run ci/build-app.py build a-Shell device
+        run: uv run ci/build-app.py build a-Shell ${{ matrix.platform }}
+      - name: Install and verify locked pure Python runtime resources
+        run: |
+          app="upstream/.build/app/a-Shell-${{ matrix.platform }}/Build/Products/Debug-${{ matrix.sdk }}/a-Shell.app"
+          uv run --no-project --with pip python -m pip download --no-deps --require-hashes --only-binary=:all: --platform any --implementation py --abi none -r myssh/Integration/python-ios-pure.lock -d "$RUNNER_TEMP/pure-wheels"
+          python3 myssh/Integration/install-python-resources.py "$app" "$RUNNER_TEMP/pure-wheels"
+      - name: Exercise bundled Python and render PNG in iPhone Simulator
+        if: matrix.platform == 'simulator'
+        run: bash myssh/Integration/simulator-smoke.sh upstream/.build/app/a-Shell-simulator/Build/Products/Debug-iphonesimulator/a-Shell.app
       - name: Measure uncompressed app contents
         working-directory: upstream
         run: |
-          app=".build/app/a-Shell-device/Build/Products/Debug-iphoneos/a-Shell.app"
+          app=".build/app/a-Shell-${{ matrix.platform }}/Build/Products/Debug-${{ matrix.sdk }}/a-Shell.app"
           test -d "$app"
           du -sh "$app"
           du -sh "$app"/* | sort -h | tail -30
           echo "Preview build only: no signing or device runtime verification."
       - name: Package unsigned isolated preview IPA and validate archive
+        if: matrix.platform == 'device'
         working-directory: upstream
         run: |
           set -euo pipefail
-          app=".build/app/a-Shell-device/Build/Products/Debug-iphoneos/a-Shell.app"
+          app=".build/app/a-Shell-${{ matrix.platform }}/Build/Products/Debug-${{ matrix.sdk }}/a-Shell.app"
           output="$RUNNER_TEMP/myssh-preview"
           mkdir -p "$output" "$RUNNER_TEMP/myssh-staging/Payload"
           stage="$RUNNER_TEMP/myssh-staging"
@@ -144,6 +163,10 @@ jobs:
           assert all(s.startswith("myssh-local") for item in p["CFBundleURLTypes"] for s in item["CFBundleURLSchemes"])
           assert p.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon"), "Missing compiled icon"
           subprocess.run(["lipo", str(app / p["CFBundleExecutable"]), "-verify_arch", "arm64"], check=True)
+          assert p["CFBundleVersion"] == "12"
+          for fw in (app / "Frameworks").glob("*.framework"):
+              info = plistlib.loads((fw / "Info.plist").read_bytes())
+              subprocess.run(["lipo", str(fw / info["CFBundleExecutable"]), "-verify_arch", "arm64"], check=True)
           actual = set()
           for ext in (app / "PlugIns").glob("*.appex"):
               info = plistlib.loads((ext / "Info.plist").read_bytes())
@@ -155,23 +178,115 @@ jobs:
           assert (app / "Frameworks").is_dir()
           print("Verified preview identity, icon, arm64 executable, extensions and framework directory")
           PY
-          (cd "$stage" && /usr/bin/zip -qry "$output/MySSH-3.0-preview-unsigned.ipa" Payload)
-          /usr/bin/unzip -tq "$output/MySSH-3.0-preview-unsigned.ipa"
-          (cd "$output" && shasum -a 256 MySSH-3.0-preview-unsigned.ipa > SHA256SUMS.txt)
-          ls -lh "$output"
-          printf '%s\n' 'Unsigned device preview; signing and physical-device runtime tests required.' 'Uses separate com.huangenxu.myssh.preview bundle ID. App Group and iCloud capabilities require matching provisioning; re-signing may omit capabilities and break Shortcuts/iCloud.' 'No runtime test or production security validation is implied by packaging.' > "$output/README.txt"
-      - name: Upload unsigned device preview
+          (cd "$stage" && /usr/bin/zip -qry "$output/MySSH-3.0-preview2-unsigned.ipa" Payload)
+          /usr/bin/unzip -tq "$output/MySSH-3.0-preview2-unsigned.ipa"
+          (cd "$output" && shasum -a 256 MySSH-3.0-preview2-unsigned.ipa > SHA256SUMS.txt)
+          cd "$output"
+          split -b 64m -a 2 MySSH-3.0-preview2-unsigned.ipa MySSH30p2.part
+          cat MySSH30p2.part?? > "$RUNNER_TEMP/rejoined.ipa"
+          test ! -e MySSH30p2.partak
+          cmp MySSH-3.0-preview2-unsigned.ipa "$RUNNER_TEMP/rejoined.ipa"
+          shasum -a 256 "$RUNNER_TEMP/rejoined.ipa"
+          shasum -a 256 MySSH30p2.part?? > PARTS.sha256
+          wc -c MySSH-3.0-preview2-unsigned.ipa
+          cat SHA256SUMS.txt
+          cp "$GITHUB_WORKSPACE/myssh/docs/Preview2.md" README.md
+      - name: Upload original IPA and verification instructions
+        if: matrix.platform == 'device'
         uses: actions/upload-artifact@v4
         with:
-          name: MySSH-3.0-preview-unsigned
-          path: ${{ runner.temp }}/myssh-preview/
+          name: MySSH-3.0-preview2-unsigned
+          path: |
+            ${{ runner.temp }}/myssh-preview/*.ipa
+            ${{ runner.temp }}/myssh-preview/*.txt
+            ${{ runner.temp }}/myssh-preview/README.md
+            ${{ runner.temp }}/myssh-preview/PARTS.sha256
           compression-level: 0
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partaa
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaa
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partab
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partab
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partac
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partac
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partad
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partad
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partae
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partae
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partaf
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaf
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partag
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partag
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partah
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partah
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partai
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partai
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'device'
+        with:
+          name: MySSH30p2.partaj
+          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaj
+          compression-level: 0
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.platform == 'simulator'
+        with:
+          name: simulator-receipts
+          path: |
+            ${{ runner.temp }}/preview2-runtime.json
+            ${{ runner.temp }}/preview2-test.png
+            ${{ runner.temp }}/Acceptance.xcresult
+            ${{ runner.temp }}/environment-test/*.log
       - name: Collect diagnostics
         if: always()
         run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/hybrid-summary.md"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hybrid-summary
+          name: hybrid-summary-${{ matrix.platform }}
           path: ${{ runner.temp }}/hybrid-summary.md

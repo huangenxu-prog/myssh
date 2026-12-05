@@ -3,6 +3,7 @@ on:
   push:
     branches: [rebuild/ashell-integration]
     paths:
+      - 'Integration/**'
       - 'Sources/**'
       - 'Tests/**'
       - '.github/workflows/myssh-3-regression.yml'
