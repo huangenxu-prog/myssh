@@ -569,12 +569,11 @@ private struct TerminalPane: View {
             HStack(spacing: 18) {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
                 Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
-                PasteButton(payloadType: String.self) { strings in
-                    let pasted = strings.joined(separator: "\n")
+                ToolbarPasteControl { pasted in
                     guard !pasted.isEmpty, pasted != tab.draft else { return }
                     if tab.draft.isEmpty { tab.draft = pasted }
                     else { replacement = pasted; confirmReplace = true }
-                }.labelStyle(.iconOnly).tint(.secondary).accessibilityLabel("粘贴命令")
+                }.frame(width: 32, height: 36)
                 Button { session.clear() } label: { Image(systemName: "eraser") }
                     .accessibilityLabel("清屏").disabled(session.busy)
                 Spacer()
