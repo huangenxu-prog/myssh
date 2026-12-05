@@ -182,12 +182,6 @@ jobs:
           /usr/bin/unzip -tq "$output/MySSH-3.0-preview2-unsigned.ipa"
           (cd "$output" && shasum -a 256 MySSH-3.0-preview2-unsigned.ipa > SHA256SUMS.txt)
           cd "$output"
-          split -b 64m -a 2 MySSH-3.0-preview2-unsigned.ipa MySSH30p2.part
-          cat MySSH30p2.part?? > "$RUNNER_TEMP/rejoined.ipa"
-          test ! -e MySSH30p2.partak
-          cmp MySSH-3.0-preview2-unsigned.ipa "$RUNNER_TEMP/rejoined.ipa"
-          shasum -a 256 "$RUNNER_TEMP/rejoined.ipa"
-          shasum -a 256 MySSH30p2.part?? > PARTS.sha256
           wc -c MySSH-3.0-preview2-unsigned.ipa
           cat SHA256SUMS.txt
           cp "$GITHUB_WORKSPACE/myssh/docs/Preview2.md" README.md
@@ -200,79 +194,8 @@ jobs:
             ${{ runner.temp }}/myssh-preview/*.ipa
             ${{ runner.temp }}/myssh-preview/*.txt
             ${{ runner.temp }}/myssh-preview/README.md
-            ${{ runner.temp }}/myssh-preview/PARTS.sha256
           compression-level: 0
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partaa
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaa
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partab
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partab
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partac
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partac
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partad
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partad
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partae
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partae
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partaf
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaf
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partag
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partag
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partah
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partah
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partai
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partai
-          compression-level: 0
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'device'
-        with:
-          name: MySSH30p2.partaj
-          path: ${{ runner.temp }}/myssh-preview/MySSH30p2.partaj
-          compression-level: 0
-          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always() && matrix.platform == 'simulator'
         with:
