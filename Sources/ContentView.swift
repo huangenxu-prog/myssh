@@ -500,6 +500,7 @@ private struct TerminalPane: View {
     @State private var exportFilename = "MySSH-log"
     @State private var exporting = false
     @State private var exportError: String?
+    @State private var connectionReport: String?
     @FocusState private var focused: Bool
     @State private var editor = false
     @State private var history = false
@@ -539,6 +540,14 @@ private struct TerminalPane: View {
                         export(session.transcript)
                     }.disabled(session.busy || (session.records.isEmpty && session.log.isEmpty))
                     Divider()
+                    Button("检测连接耗时", systemImage: "timer") {
+                        Task {
+                            let ok = await session.validateIdleConnection()
+                            let login = session.connectionMilliseconds.map { "\($0) ms" } ?? "未记录"
+                            let probe = ok ? (session.probeMilliseconds.map { "\($0) ms" } ?? "未测得") : "失败或超时"
+                            connectionReport = "登录及握手：\(login)\nSSH 命令往返：\(probe)\n不是 ICMP ping 延迟。"
+                        }
+                    }.disabled(!session.connected || session.busy)
                     Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }.disabled(!session.connected || session.busy)
                     Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }.disabled(!session.connected || session.busy)
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -655,6 +664,9 @@ private struct TerminalPane: View {
                 exportDocument = nil
                 if case .failure(let error) = result { exportError = error.localizedDescription }
             }
+            .alert("连接耗时", isPresented: Binding(get: { connectionReport != nil }, set: { if !$0 { connectionReport = nil } })) {
+                Button("关闭", role: .cancel) { connectionReport = nil }
+            } message: { Text(connectionReport ?? "") }
             .alert("日志导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
                 Button("关闭", role: .cancel) { exportError = nil }
             } message: { Text(exportError ?? "") }

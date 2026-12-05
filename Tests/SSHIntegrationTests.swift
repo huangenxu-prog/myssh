@@ -48,6 +48,7 @@ struct SSHIntegrationTests {
         try expect(first.connected, "real OpenSSH public-key login: \(first.log)")
         let alive = await first.validateIdleConnection()
         try expect(alive, "live connection probe")
+        try expect(first.connectionMilliseconds != nil && first.probeMilliseconds != nil, "successful login and SSH command RTT are recorded")
         let second = SSHSession()
         await dial(second, pin: hostKey)
         try expect(second.connected, "second independent session")

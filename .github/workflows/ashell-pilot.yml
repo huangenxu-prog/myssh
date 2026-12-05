@@ -4,7 +4,6 @@ on:
     branches: [rebuild/ashell-integration]
     paths:
       - '.github/workflows/ashell-pilot.yml'
-      - 'docs/ashell-integration.md'
   workflow_dispatch:
 permissions:
   contents: read

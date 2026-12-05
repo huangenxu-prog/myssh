@@ -34,6 +34,8 @@ final class SSHSession: ObservableObject {
     @Published private(set) var outputRevision = 0
     @Published private(set) var metrics: HostMetrics?
     @Published private(set) var metricError = ""
+    @Published private(set) var connectionMilliseconds: Int?
+    @Published private(set) var probeMilliseconds: Int?
     @Published private(set) var linkState: SSHLinkState = .disconnected
     @Published private(set) var activity: SSHActivity = .idle
     var connected: Bool { linkState == .connected && client?.isConnected == true }
@@ -49,6 +51,9 @@ final class SSHSession: ObservableObject {
     func connect(host: String, port: Int, user: String, password: String, hostPublicKey: String? = nil, authMode: String? = nil) async {
         guard !busy else { return }
         activity = .connecting
+        let started = DispatchTime.now().uptimeNanoseconds
+        connectionMilliseconds = nil
+        probeMilliseconds = nil
         defer { activity = .idle }
         guard !host.isEmpty, (1...65535).contains(port), !user.isEmpty else {
             log += "请填写有效的主机、端口和用户名\n"
@@ -100,6 +105,7 @@ final class SSHSession: ObservableObject {
             let newClient = try result.get()
             guard newClient.isConnected else { try? await newClient.close(); throw MySSHError.unavailable }
             client = newClient
+            connectionMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
             linkState = .connected
             canAutoRecover = true
             if !explicitKey.isEmpty { HostKeyStore.save(explicitKey, endpoint: endpoint) }
@@ -147,6 +153,8 @@ final class SSHSession: ObservableObject {
             return false
         }
         activity = .checking
+        let started = DispatchTime.now().uptimeNanoseconds
+        probeMilliseconds = nil
         defer { activity = .idle }
         let gate = DeadlineGate<Bool>()
         let probe = Task {
@@ -164,7 +172,10 @@ final class SSHSession: ObservableObject {
         }
         let responsive = await gate.wait()
         probe.cancel(); timer.cancel()
-        if responsive, client === current, connected { return true }
+        if responsive, client === current, connected {
+            probeMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+            return true
+        }
         if client === current {
             client = nil
             linkState = .disconnected
