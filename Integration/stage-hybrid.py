@@ -23,6 +23,7 @@ for path in sorted((source / "Sources").glob("*.swift")):
         text = replace_once(text, "struct ContentView: View {", """struct MySSHRootView: View {
     let localTerminal: AnyView
     let dismissLocalKeyboard: () -> Void
+    let copyLocalText: (Bool) -> Void
     let setLocalFontSize: (Double) -> Void
     let onSelectLocal: (Bool) -> Void
     @AppStorage("myssh.localFontSize") private var localFontSize = 13.0""")
@@ -32,6 +33,14 @@ for path in sorted((source / "Sources").glob("*.swift")):
                 HStack {
                     Button("服务器", systemImage: "chevron.backward") { page = .servers }
                     Spacer()
+                    Menu {
+                        Button("复制当前屏幕") { copyLocalText(false) }
+                        Button("复制全部终端历史") { copyLocalText(true) }
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("复制本地终端")
                     Button("收起键盘", systemImage: "keyboard.chevron.compact.down", action: dismissLocalKeyboard)
                 }
                 .padding(.horizontal, 10)
@@ -63,6 +72,22 @@ for path in sorted((source / "Sources").glob("*.swift")):
                 }
             }
             Section("安全")''')
+        text = replace_once(text, r'''                    Button("复制全部终端内容", systemImage: "doc.on.clipboard") {''', r'''                    Button("复制最近一次命令", systemImage: "doc.on.doc") {
+                        if let record = session.records.last { UIPasteboard.general.string = record.command }
+                    }.disabled(session.records.isEmpty)
+                    Button("复制最近一次完整记录", systemImage: "doc.on.doc") {
+                        if let record = session.records.last { UIPasteboard.general.string = completeRecordText(record) }
+                    }.disabled(session.records.isEmpty)
+                    Button("复制全部终端内容", systemImage: "doc.on.clipboard") {''')
+        text = replace_once(text, r'''                    Button("复制结果") { UIPasteboard.general.string = record.copyText }''', r'''                    Button("复制结果") { UIPasteboard.general.string = record.copyText }
+                    Button("复制完整记录") { UIPasteboard.general.string = completeRecordText(record) }''')
+        text = replace_once(text, r'''    private func recordView(''', r'''    private func completeRecordText(_ record: CommandRecord) -> String {
+        let duration = record.elapsed.map { String(format: " · %.2fs", $0) } ?? ""
+        return ["$ " + record.command, record.copyText, record.status + duration]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    private func recordView(''')
         # Old tab is no longer reachable; delete its view, leave shared catalog
         # and remote editor paths intact. No automatic local execution of remote shortcuts.
         start = text.index("    // Transitional legacy tab")
@@ -90,6 +115,25 @@ text = replace_once(text, "window.rootViewController = TerminalHostingController
                 dismissLocalKeyboard: { [weak self] in
                     self?.hideKeyboard()
                     _ = localView.webview.webView.resignFirstResponder()
+                },
+                copyLocalText: { all in
+                    let view = localView.terminalview.view
+                    guard view.window != nil else { return }
+                    let terminal = view.getTerminal()
+                    let dims = terminal.getDims()
+                    let first = all ? 0 : max(0, terminal.getTopVisibleRow())
+                    guard dims.rows > 0, dims.cols > 0,
+                          terminal.bufferLine(atRow: first) != nil else { return }
+                    var last = first
+                    if all {
+                        while terminal.bufferLine(atRow: last + 1) != nil { last += 1 }
+                    } else {
+                        while last - first + 1 < dims.rows,
+                              terminal.bufferLine(atRow: last + 1) != nil { last += 1 }
+                    }
+                    let copied = terminal.getText(start: SwiftTerm.Position(col: 0, row: first),
+                                                 end: SwiftTerm.Position(col: dims.cols, row: last))
+                    UIPasteboard.general.string = copied
                 },
                 setLocalFontSize: { [weak self] size in
                     self?.configWindow(fontSize: Float(size), fontName: nil, backgroundColor: nil, foregroundColor: nil,
