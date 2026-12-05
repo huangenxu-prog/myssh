@@ -143,14 +143,14 @@ jobs:
           assert p["AppGroupIdentifier"] == "group." + base
           assert all(s.startswith("myssh-local") for item in p["CFBundleURLTypes"] for s in item["CFBundleURLSchemes"])
           assert p.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon"), "Missing compiled icon"
-          subprocess.run(["lipo", "-verify_arch", "arm64", str(app / p["CFBundleExecutable"])], check=True)
+          subprocess.run(["lipo", str(app / p["CFBundleExecutable"]), "-verify_arch", "arm64"], check=True)
           actual = set()
           for ext in (app / "PlugIns").glob("*.appex"):
               info = plistlib.loads((ext / "Info.plist").read_bytes())
               actual.add(info["CFBundleIdentifier"])
               assert info["CFBundleShortVersionString"] == p["CFBundleShortVersionString"]
               assert info["CFBundleVersion"] == p["CFBundleVersion"]
-              subprocess.run(["lipo", "-verify_arch", "arm64", str(ext / info["CFBundleExecutable"])], check=True)
+              subprocess.run(["lipo", str(ext / info["CFBundleExecutable"]), "-verify_arch", "arm64"], check=True)
           assert actual == {base + ".Intents", base + ".IntentsUI"}, actual
           assert (app / "Frameworks").is_dir()
           print("Verified preview identity, icon, arm64 executable, extensions and framework directory")
