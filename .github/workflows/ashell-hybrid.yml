@@ -1,0 +1,61 @@
+name: MySSH 3.0 hybrid full-runtime compile pilot
+on:
+  push:
+    branches: [rebuild/ashell-integration]
+    paths:
+      - 'Integration/**'
+      - '.github/workflows/ashell-hybrid.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hybrid:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: myssh
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: holzschu/a-shell
+          ref: 9d42fb6c7c12012274926a8eda7a29b3d3135c71
+          persist-credentials: false
+          path: upstream
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          version: '0.11.21'
+      - name: Pin available compatible SwiftTerm
+        working-directory: upstream
+        run: |
+          git update-index --cacheinfo 160000,6cc998574dffaa79596f999da222adc62fe4fe6f,SwiftTerm
+          git submodule update --init -- SwiftTerm
+          test "$(git -C SwiftTerm rev-parse HEAD)" = 6cc998574dffaa79596f999da222adc62fe4fe6f
+      - name: Stage actual MySSH views in full upstream target
+        run: |
+          python3 myssh/Integration/stage-hybrid.py myssh upstream
+          gem install xcodeproj -v 1.27.0 --no-document
+          ruby myssh/Integration/add-myssh-target.rb upstream/a-Shell.xcodeproj MySSHBridge
+          git -C upstream diff --stat
+      - name: Compile hybrid device target
+        working-directory: upstream
+        run: uv run ci/build-app.py build a-Shell device
+      - name: Measure uncompressed app contents
+        working-directory: upstream
+        run: |
+          app=".build/app/a-Shell-device/Build/Products/Debug-iphoneos/a-Shell.app"
+          test -d "$app"
+          du -sh "$app"
+          du -sh "$app"/* | sort -h | tail -30
+          echo "Compile pilot only: original upstream bundle ID, no IPA, no signing, no device runtime verification."
+      - name: Collect diagnostics
+        if: always()
+        run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/hybrid-summary.md"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hybrid-summary
+          path: ${{ runner.temp }}/hybrid-summary.md
