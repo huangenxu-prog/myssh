@@ -3,13 +3,17 @@ import Citadel
 import NIOCore
 import SwiftTerm
 import UniformTypeIdentifiers
+import Crypto
+import UIKit
 
 enum MySSHError: LocalizedError {
-    case unavailable, oversized, invalidName, invalidText, timeout
+    case unavailable, oversized, invalidName, invalidText, timeout, operationTimeout, incompleteTransfer
     var errorDescription: String? {
         switch self {
         case .unavailable: return "连接不可用或正在忙碌"
         case .timeout: return "SSH 连接超时"
+        case .operationTimeout: return "操作超时，远端结果未知，请核实后再试"
+        case .incompleteTransfer: return "文件传输完整性校验失败，请核实远端文件"
         case .oversized: return "文件超过 5 MB 或大小未知"
         case .invalidName: return "文件名不合法"
         case .invalidText: return "不是 UTF-8 文本"
@@ -17,55 +21,112 @@ enum MySSHError: LocalizedError {
     }
 }
 
+private final class SafeTerminalView: TerminalView {
+    var pasteHandler: ((String) -> Void)?
+    @objc override func paste(_ sender: Any?) {
+        if let text = UIPasteboard.general.string, !text.isEmpty {
+            pasteHandler?(text)
+        }
+    }
+}
+
 @MainActor
 private final class PTYModel: NSObject, ObservableObject, TerminalViewDelegate {
+    private enum Input { case bytes([UInt8]), resize(Int, Int) }
     @Published var status = "正在建立交互终端"
-    let terminal = TerminalView(frame: .zero, font: nil)
-    var writer: TTYStdinWriter?
-    var task: Task<Void, Never>?
-    var writeTask: Task<Void, Never>?
+    @Published var pendingPaste: String?
+    let terminal = SafeTerminalView(frame: .zero, font: nil)
+    private var task: Task<Void, Never>?
+    private var writeTask: Task<Void, Never>?
+    private var input: AsyncStream<Input>.Continuation?
+    private var generation = UUID()
     private var pendingSize = (80, 24)
     override init() {
         super.init()
         terminal.terminalDelegate = self
+        terminal.pasteHandler = { [weak self] text in self?.preparePaste(text) }
     }
     func start(_ session: SSHSession) {
         guard task == nil else { return }
+        let id = UUID()
+        generation = id
         task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.generation == id {
+                    self.input?.finish(); self.input = nil
+                    self.writeTask?.cancel(); self.writeTask = nil
+                    self.task = nil
+                }
+            }
             do {
-                try await session.interactive { input, output in
-                    self.writer = output
+                try await session.interactive { inbound, outbound in
+                    guard self.generation == id, !Task.isCancelled else { return }
+                    let (queue, continuation) = AsyncStream<Input>.makeStream(bufferingPolicy: .bufferingOldest(256))
+                    self.input = continuation
                     self.status = "交互终端已连接"
-                    try await output.changeSize(cols: self.pendingSize.0, rows: self.pendingSize.1, pixelWidth: 0, pixelHeight: 0)
-                    for try await event in input {
-                        if Task.isCancelled { break }
+                    continuation.yield(.resize(self.pendingSize.0, self.pendingSize.1))
+                    self.writeTask = Task { [weak self] in
+                        for await item in queue {
+                            guard let self, self.generation == id, !Task.isCancelled else { return }
+                            do {
+                                switch item {
+                                case .bytes(let bytes):
+                                    try await outbound.write(ByteBuffer(bytes: bytes))
+                                case .resize(let cols, let rows):
+                                    try await outbound.changeSize(cols: cols, rows: rows, pixelWidth: 0, pixelHeight: 0)
+                                }
+                            } catch {
+                                self.status = "发送失败：\(error.localizedDescription)"
+                                self.input?.finish()
+                                self.input = nil
+                                return
+                            }
+                        }
+                    }
+                    for try await event in inbound {
+                        guard self.generation == id, !Task.isCancelled else { break }
                         switch event {
                         case .stdout(let b), .stderr(let b):
                             self.terminal.feed(byteArray: Array(b.readableBytesView)[...])
                         }
                     }
                 }
-                self.status = "交互终端已结束"
-            } catch { self.status = "交互终端：\(error.localizedDescription)" }
-            self.writer = nil
-            self.task = nil
+                if self.generation == id { self.status = "交互终端已结束" }
+            } catch {
+                if self.generation == id { self.status = "交互终端：\(error.localizedDescription)" }
+            }
         }
     }
-    func stop() { task?.cancel(); writeTask?.cancel(); writer = nil }
-    func sendBytes(_ bytes: [UInt8]) {
-        guard let writer else { return }
-        let previous = writeTask
-        writeTask = Task { [weak self] in
-            await previous?.value
-            guard !Task.isCancelled else { return }
-            do { var b = ByteBuffer(); b.writeBytes(bytes); try await writer.write(b) }
-            catch { self?.status = "发送失败：\(error.localizedDescription)" }
+    func stop(_ session: SSHSession) {
+        generation = UUID()
+        input?.finish(); input = nil
+        writeTask?.cancel(); writeTask = nil
+        task?.cancel(); task = nil
+        pendingPaste = nil
+        session.releaseInteractiveIfStuck()
+    }
+    private func enqueue(_ value: Input) {
+        guard let input else { status = "交互终端尚未就绪"; return }
+        if case .dropped = input.yield(value) { status = "发送队列已满，本次输入未发送" }
+    }
+    func sendBytes(_ bytes: [UInt8]) { enqueue(.bytes(bytes)) }
+    private func preparePaste(_ text: String) {
+        guard text.utf8.count <= 1024 * 1024 else { status = "单次交互粘贴超过 1 MiB，请分批粘贴"; return }
+        if text.contains("\n") || text.contains("\r") { pendingPaste = text }
+        else { pasteConfirmed(text) }
+    }
+    func pasteConfirmed(_ text: String) {
+        pendingPaste = nil
+        var bytes = Array(text.utf8)
+        if terminal.getTerminal().bracketedPasteMode {
+            bytes = Array("\u{1b}[200~".utf8) + bytes + Array("\u{1b}[201~".utf8)
         }
+        sendBytes(bytes)
     }
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         pendingSize = (max(1, newCols), max(1, newRows))
-        if let writer { Task { try? await writer.changeSize(cols: max(1,newCols), rows: max(1,newRows), pixelWidth: 0, pixelHeight: 0) } }
+        if input != nil { enqueue(.resize(pendingSize.0, pendingSize.1)) }
     }
     func send(source: TerminalView, data: ArraySlice<UInt8>) { sendBytes(Array(data)) }
     func setTerminalTitle(source: TerminalView, title: String) {}
@@ -105,8 +166,21 @@ struct PTYScreen: View {
                     }.padding(.horizontal)
                 }
             }.navigationTitle(host + " · PTY").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { model.stop(); dismiss() } } }
-        }.task { model.start(session) }.onDisappear { model.stop() }
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { model.stop(session); dismiss() } } }
+                .confirmationDialog("粘贴多行命令？", isPresented: Binding(
+                    get: { model.pendingPaste != nil },
+                    set: { if !$0 { model.pendingPaste = nil } }
+                ), titleVisibility: .visible) {
+                    Button("确认粘贴") { if let text = model.pendingPaste { model.pasteConfirmed(text) } }
+                    Button("取消", role: .cancel) { model.pendingPaste = nil }
+                } message: { Text("交互终端可能直接执行多行输入，请确认。") }
+        }.task { model.start(session) }.onDisappear { model.stop(session) }
+            .onChange(of: session.linkState) { _, state in
+                if state == .disconnected {
+                    model.stop(session)
+                    model.status = "连接已断开，请关闭交互终端后重连"
+                }
+            }
     }
 }
 
@@ -290,9 +364,12 @@ struct RemoteFiles: View {
                         var data = Data()
                         while data.count < Int(size) {
                             let b = try await file.read(from: UInt64(data.count), length: UInt32(min(32000, Int(size) - data.count)))
-                            guard b.readableBytes > 0 else { break }
+                            guard b.readableBytes > 0, b.readableBytes <= Int(size) - data.count else { throw MySSHError.incompleteTransfer }
                             data.append(contentsOf: b.readableBytesView)
                         }
+                        guard data.count == Int(size) else { throw MySSHError.incompleteTransfer }
+                        let after = try await sftp.getAttributes(at: target)
+                        guard after.size == size else { throw MySSHError.incompleteTransfer }
                         return data
                     }
                 }
@@ -309,8 +386,30 @@ struct RemoteFiles: View {
             // SFTP v3 SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL; never overwrite.
             let flags = SFTPOpenFileFlags(rawValue: 0x2a)
             try await sftp.withFile(filePath: target, flags: flags) { file in
-                var b = ByteBuffer(); b.writeBytes(data); try await file.write(b)
+                var offset = 0
+                while offset < data.count {
+                    try Task.checkCancellation()
+                    let count = min(32_000, data.count - offset)
+                    let bytes = data[offset..<(offset + count)]
+                    try await file.write(ByteBuffer(bytes: Array(bytes)), at: UInt64(offset))
+                    offset += count
+                }
             }
+            let attrs = try await sftp.getAttributes(at: target)
+            guard attrs.size == UInt64(data.count) else { throw MySSHError.incompleteTransfer }
+            let digest = try await sftp.withFile(filePath: target, flags: .read) { file in
+                var hash = SHA256()
+                var offset = 0
+                while offset < data.count {
+                    try Task.checkCancellation()
+                    let b = try await file.read(from: UInt64(offset), length: UInt32(min(32_000, data.count - offset)))
+                    guard b.readableBytes > 0, b.readableBytes <= data.count - offset else { throw MySSHError.incompleteTransfer }
+                    hash.update(data: Data(b.readableBytesView))
+                    offset += b.readableBytes
+                }
+                return hash.finalize()
+            }
+            guard digest == SHA256.hash(data: data) else { throw MySSHError.incompleteTransfer }
         }
     }
 }

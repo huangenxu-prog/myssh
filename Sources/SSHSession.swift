@@ -31,6 +31,7 @@ struct HostMetrics {
 final class SSHSession: ObservableObject {
     @Published private(set) var log = ""
     @Published private(set) var records: [CommandRecord] = []
+    @Published private(set) var outputRevision = 0
     @Published private(set) var metrics: HostMetrics?
     @Published private(set) var metricError = ""
     @Published private(set) var linkState: SSHLinkState = .disconnected
@@ -41,6 +42,7 @@ final class SSHSession: ObservableObject {
     private(set) var canAutoRecover = false
     private var commandID: UUID?
     private var commandTask: Task<Void, Never>?
+    private var interactiveID: UUID?
     @Published private(set) var hostKeyChallenge: HostKeyChallenge?
     private var client: SSHClient?
 
@@ -221,6 +223,7 @@ final class SSHSession: ObservableObject {
             guard commandID == record.id, records.indices.contains(i), records[i].id == record.id else { return }
             records[i].output = String(decoding: out, as: UTF8.self) + (outClipped ? "\n[输出超出显示上限]" : "")
             records[i].errors = String(decoding: err, as: UTF8.self) + (errClipped ? "\n[输出超出显示上限]" : "")
+            outputRevision &+= 1
         }
         do {
             let stream = try await client.executeCommandStream(receipt.wrapped(command))
@@ -306,7 +309,9 @@ final class SSHSession: ObservableObject {
         df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}'
         """
         do {
-            let output = try await client.executeCommand(script)
+            let output = try await bounded(client: client, seconds: 10) {
+                try await client.executeCommand(script, maxResponseSize: 4096)
+            }
             let v = String(buffer: output).split(whereSeparator: { $0.isWhitespace }).compactMap { Double($0) }
             guard v.count == 3, v.allSatisfy({ $0.isFinite && (0...100).contains($0) }) else {
                 metricError = "未取得有效 Linux 资源数据"; return
@@ -342,7 +347,9 @@ final class SSHSession: ObservableObject {
     func interactive(_ perform: @escaping (TTYOutput, TTYStdinWriter) async throws -> Void) async throws {
         guard connected, !busy, let client else { throw MySSHError.unavailable }
         activity = .interactive
-        defer { activity = .idle }
+        let id = UUID()
+        interactiveID = id
+        defer { if interactiveID == id { interactiveID = nil; activity = .idle } }
         try await client.withPTY(
             SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true, term: "xterm-256color",
@@ -353,11 +360,49 @@ final class SSHSession: ObservableObject {
         )
     }
 
+    func releaseInteractiveIfStuck() {
+        guard activity == .interactive, let id = interactiveID else { return }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard interactiveID == id else { return }
+            interactiveID = nil
+            let old = client
+            client = nil
+            linkState = .disconnected
+            activity = .idle
+            if let old { Task { try? await old.close() } }
+            log += "\n交互终端未及时关闭，已释放连接；不会重放输入\n"
+        }
+    }
+
+    private func bounded<T>(client current: SSHClient, seconds: UInt64,
+                            operation: @escaping () async throws -> T) async throws -> T {
+        let gate = DeadlineGate<Result<T, Error>>()
+        let worker = Task {
+            do { gate.finish(.success(try await operation())) }
+            catch { gate.finish(.failure(error)) }
+        }
+        let timer = Task {
+            do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) }
+            catch { return }
+            if gate.finish(.failure(MySSHError.operationTimeout)), self.client === current {
+                self.client = nil
+                self.linkState = .disconnected
+                Task { try? await current.close() }
+            }
+        }
+        let result = await gate.wait()
+        worker.cancel(); timer.cancel()
+        return try result.get()
+    }
+
     func fileOperation<T>(_ perform: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
         guard connected, !busy, let client else { throw MySSHError.unavailable }
         activity = .files
         defer { activity = .idle }
-        return try await client.withSFTP(perform)
+        return try await bounded(client: client, seconds: 120) {
+            try await client.withSFTP(perform)
+        }
     }
 
     func clear() { guard !busy else { return }; records.removeAll(); log = "" }

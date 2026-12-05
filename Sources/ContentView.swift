@@ -27,6 +27,7 @@ private final class TerminalTab: ObservableObject, Identifiable {
     @Published var history: [String] = []
     var recoveryTask: Task<Void, Never>?
     var recoveryExhausted = false
+    var recoveryID = UUID()
     var pendingProbe = false
     var lastProbe = Date.distantPast
     var closing = false
@@ -103,7 +104,7 @@ struct ContentView: View {
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
-                guard scenePhase == .active, reachability.reachable else { continue }
+                guard UIApplication.shared.applicationState == .active, reachability.reachable else { continue }
                 for tab in sessions where tab.session.canAutoRecover {
                     let probe = tab.pendingProbe || Date().timeIntervalSince(tab.lastProbe) >= 60
                     if !tab.session.connected || probe { recover(tab, probe: probe) }
@@ -361,23 +362,26 @@ struct ContentView: View {
     private func recover(_ tab: TerminalTab, probe: Bool) {
         guard !tab.closing, tab.session.canAutoRecover, tab.session.hostKeyChallenge == nil,
               !tab.recoveryExhausted, tab.recoveryTask == nil,
-              scenePhase == .active, reachability.reachable else { return }
+              UIApplication.shared.applicationState == .active, reachability.reachable else { return }
         if tab.session.busy { tab.pendingProbe = tab.pendingProbe || probe; return }
+        let id = UUID()
+        tab.recoveryID = id
         tab.recoveryTask = Task {
-            defer { tab.recoveryTask = nil }
+            defer { if tab.recoveryID == id { tab.recoveryTask = nil } }
             tab.pendingProbe = false
             tab.lastProbe = Date()
             if tab.session.connected {
                 if !probe { return }
                 if await tab.session.validateIdleConnection() { return }
+                guard !Task.isCancelled, tab.recoveryID == id else { return }
             }
             for delay in RecoveryPolicy.delays {
                 if delay > 0 {
                     do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
                 }
-                guard !Task.isCancelled, !tab.closing, !tab.session.busy,
+                guard !Task.isCancelled, tab.recoveryID == id, !tab.closing, !tab.session.busy,
                       tab.session.canAutoRecover, tab.session.hostKeyChallenge == nil,
-                      scenePhase == .active, reachability.reachable,
+                      UIApplication.shared.applicationState == .active, reachability.reachable,
                       sessions.contains(where: { $0.id == tab.id }) else { return }
                 if tab.session.connected { return }
                 guard await dial(tab, interactive: false) else {
@@ -390,10 +394,14 @@ struct ContentView: View {
         }
     }
     private func reconnect(_ tab: TerminalTab) {
-        guard !tab.closing, !tab.session.busy, tab.recoveryTask == nil else { return }
+        guard !tab.closing, !tab.session.busy else { return }
+        tab.recoveryTask?.cancel()
         tab.recoveryExhausted = false
+        let id = UUID()
+        tab.recoveryID = id
         tab.recoveryTask = Task {
-            defer { tab.recoveryTask = nil }
+            defer { if tab.recoveryID == id { tab.recoveryTask = nil } }
+            guard !Task.isCancelled, !tab.closing else { return }
             _ = await dial(tab, interactive: true)
             tab.lastProbe = Date()
         }
@@ -492,6 +500,7 @@ private struct TerminalPane: View {
     @State private var showPTY = false
     @State private var showFiles = false
     @State private var confirmStop = false
+    @State private var followOutput = true
     init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void) {
         _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
         self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect
@@ -510,7 +519,7 @@ private struct TerminalPane: View {
                     }.disabled(session.records.isEmpty)
                     Button("复制全部终端内容", systemImage: "doc.on.clipboard") {
                         UIPasteboard.general.string = session.transcript
-                    }.disabled(session.transcript.isEmpty)
+                    }.disabled(session.records.isEmpty && session.log.isEmpty)
                     Divider()
                     Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }.disabled(!session.connected || session.busy)
                     Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }.disabled(!session.connected || session.busy)
@@ -545,8 +554,16 @@ private struct TerminalPane: View {
                         Color.clear.frame(height: 1).id("end")
                     }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 }.background(Color(red: 0.06, green: 0.08, blue: 0.11), in: RoundedRectangle(cornerRadius: 12))
-                    .onChange(of: session.records.count) { if search.isEmpty { proxy.scrollTo("end", anchor: .bottom) } }
-                    .onChange(of: session.busy) { if search.isEmpty { proxy.scrollTo("end", anchor: .bottom) } }
+                    .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { value in
+                        if abs(value.translation.height) > abs(value.translation.width) { followOutput = false }
+                    })
+                    .onChange(of: session.records.last?.id) {
+                        followOutput = true
+                        if search.isEmpty { proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                    .onChange(of: session.outputRevision) {
+                        if followOutput && search.isEmpty { proxy.scrollTo("end", anchor: .bottom) }
+                    }
                     .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             HStack(spacing: 18) {
