@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 extension SSHHost {
     var displayColor: Color {
@@ -61,6 +62,7 @@ struct ContentView: View {
     @State private var showAlert = false
     @State private var message = ""
     @State private var shortcuts: [Shortcut] = []
+    @State private var shortcutQuery = ""
     @State private var editingShortcut: Shortcut?
     @AppStorage("myssh.appearance") private var appearance = "system"
     @AppStorage("myssh.fontSize") private var fontSize = 13.0
@@ -250,7 +252,9 @@ struct ContentView: View {
                     }.padding(.horizontal, 10)
                 }
                 if let tab = active {
-                    TerminalPane(tab: tab, fontSize: fontSize, shortcuts: (builtIns + shortcuts).filter { $0.hostID == nil || $0.hostID == tab.host.id }, reconnect: { reconnect(tab) })
+                    TerminalPane(tab: tab, fontSize: fontSize, shortcuts: (builtIns + shortcuts).filter { $0.hostID == nil || $0.hostID == tab.host.id }, reconnect: { reconnect(tab) }, saveCommand: { command in
+                        editingShortcut = Shortcut(title: String(command.prefix(while: { !$0.isNewline }).prefix(40)), command: command, hostID: nil)
+                    })
                         .id(tab.id).padding(.horizontal, 10)
                 }
             }
@@ -277,7 +281,7 @@ struct ContentView: View {
         List {
             Section("系统管理") {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    ForEach(builtIns) { item in
+                    ForEach(builtIns.filter(matchesShortcut)) { item in
                         Button { fill(item) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 Image(systemName: "terminal").foregroundStyle(.blue)
@@ -291,7 +295,8 @@ struct ContentView: View {
             }
             Section("我的命令") {
                 if shortcuts.isEmpty { Text("点击 + 保存常用命令或多行脚本").foregroundStyle(.secondary) }
-                ForEach(shortcuts) { item in
+                else if shortcuts.filter(matchesShortcut).isEmpty { Text("没有匹配的快捷命令").foregroundStyle(.secondary) }
+                ForEach(shortcuts.filter(matchesShortcut)) { item in
                     Button { fill(item) } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.title).foregroundStyle(.primary)
@@ -304,9 +309,15 @@ struct ContentView: View {
                     }
                 }
             }
-        }.navigationTitle("快捷命令").toolbar {
+        }.navigationTitle("快捷命令")
+            .searchable(text: $shortcutQuery, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索名称或命令")
+            .toolbar {
             ToolbarItem(placement: .topBarTrailing) { Button { editingShortcut = Shortcut(title: "", command: "") } label: { Image(systemName: "plus") } }
         }
+    }
+    private func matchesShortcut(_ item: Shortcut) -> Bool {
+        let query = shortcutQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty || item.title.localizedCaseInsensitiveContains(query) || item.command.localizedCaseInsensitiveContains(query)
     }
     private func notify(_ text: String) { message = text; showAlert = true }
     private func saveShortcuts() {
@@ -489,9 +500,15 @@ private struct TerminalPane: View {
     let fontSize: Double
     let shortcuts: [Shortcut]
     let reconnect: () -> Void
+    let saveCommand: (String) -> Void
+    @State private var exportDocument: MySSHLogDocument?
+    @State private var exportFilename = "MySSH-log"
+    @State private var exporting = false
+    @State private var exportError: String?
     @FocusState private var focused: Bool
     @State private var editor = false
     @State private var history = false
+    @State private var pendingFavorite: String?
     @State private var searching = false
     @State private var search = ""
     @State private var collapsed: Set<UUID> = []
@@ -502,9 +519,9 @@ private struct TerminalPane: View {
     @State private var confirmStop = false
     @State private var pasteUnavailable = false
     @State private var followOutput = true
-    init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void) {
+    init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void, saveCommand: @escaping (String) -> Void) {
         _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
-        self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect
+        self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect; self.saveCommand = saveCommand
     }
     var body: some View {
         VStack(spacing: 8) {
@@ -521,6 +538,9 @@ private struct TerminalPane: View {
                     Button("复制全部终端内容", systemImage: "doc.on.clipboard") {
                         UIPasteboard.general.string = session.transcript
                     }.disabled(session.records.isEmpty && session.log.isEmpty)
+                    Button("导出终端日志", systemImage: "square.and.arrow.up") {
+                        export(session.transcript)
+                    }.disabled(session.busy || (session.records.isEmpty && session.log.isEmpty))
                     Divider()
                     Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }.disabled(!session.connected || session.busy)
                     Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }.disabled(!session.connected || session.busy)
@@ -619,17 +639,33 @@ private struct TerminalPane: View {
                 }
             }
         }.padding(.bottom, 6)
+            .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .plainText, defaultFilename: exportFilename) { result in
+                exportDocument = nil
+                if case .failure(let error) = result { exportError = error.localizedDescription }
+            }
+            .alert("日志导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+                Button("关闭", role: .cancel) { exportError = nil }
+            } message: { Text(exportError ?? "") }
             .fullScreenCover(isPresented: $showPTY) { PTYScreen(session: session, host: tab.host.displayName) }
             .sheet(isPresented: $showFiles) { RemoteFiles(session: session, host: tab.host.displayName) }
             .confirmationDialog("关闭 SSH 连接以中止等待？", isPresented: $confirmStop, titleVisibility: .visible) {
                 Button("断开连接", role: .destructive) { Task { await session.stopCommand() } }
             } message: { Text("远端进程可能继续运行，请重新连接后核实，不会自动重试。") }
-            .sheet(isPresented: $history) {
+            .sheet(isPresented: $history, onDismiss: {
+                if let command = pendingFavorite { pendingFavorite = nil; saveCommand(command) }
+            }) {
                 NavigationStack {
                     List {
                         if tab.history.isEmpty { Text("暂无当前会话历史").foregroundStyle(.secondary) }
                         ForEach(tab.history, id: \.self) { command in
                             Button { history = false; fill(command) } label: { Text(command).font(.system(.body, design: .monospaced)).lineLimit(5).foregroundStyle(.primary) }
+                                .contextMenu {
+                                    Button("保存为快捷命令", systemImage: "star") {
+                                        history = false
+                                        // Present the existing shortcut editor after the history sheet is dismissed.
+                                        pendingFavorite = command
+                                    }
+                                }
                         }
                     }.navigationTitle("历史命令").toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { history = false } } }
                 }
@@ -649,6 +685,15 @@ private struct TerminalPane: View {
     private func fill(_ command: String) {
         if tab.draft.isEmpty { tab.draft = command } else { replacement = command; confirmReplace = true }
     }
+    private func export(_ text: String) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        exportFilename = "MySSH-" + stamp
+        exportDocument = MySSHLogDocument(text: text)
+        exporting = true
+    }
     private func recordView(_ record: CommandRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -658,6 +703,10 @@ private struct TerminalPane: View {
                     Button("复制命令") { UIPasteboard.general.string = record.command }
                     Button("复制结果") { UIPasteboard.general.string = record.copyText }
                     Button("重新填入") { fill(record.command) }
+                    Button("保存为快捷命令", systemImage: "star") { saveCommand(record.command) }
+                    Button("导出此条日志", systemImage: "square.and.arrow.up") {
+                        export(["$ " + record.command, record.copyText, record.status].joined(separator: "\n"))
+                    }.disabled(session.busy)
                     Button(collapsed.contains(record.id) ? "展开输出" : "折叠输出") {
                         if collapsed.contains(record.id) { collapsed.remove(record.id) } else { collapsed.insert(record.id) }
                     }

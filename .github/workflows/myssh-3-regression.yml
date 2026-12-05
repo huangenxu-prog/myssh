@@ -1,0 +1,29 @@
+name: MySSH 3.0 feature regression (compile only)
+on:
+  push:
+    branches: [rebuild/ashell-integration]
+    paths:
+      - 'Sources/**'
+      - 'Tests/**'
+      - '.github/workflows/myssh-3-regression.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stability policy tests
+        run: |
+          swiftc -swift-version 5 Sources/StabilityPolicy.swift Sources/OutputCapture.swift Tests/StabilityTests.swift -o /tmp/myssh-stability-tests
+          /tmp/myssh-stability-tests
+      - name: Real SSH integration tests
+        timeout-minutes: 12
+        run: bash Tests/run-ssh-integration.sh
+      - name: Compile iOS source (no IPA)
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project MySSH.xcodeproj -scheme MySSH -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
