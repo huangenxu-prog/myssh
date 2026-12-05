@@ -170,10 +170,10 @@ struct PTYScreen: View {
                 .confirmationDialog("粘贴多行命令？", isPresented: Binding(
                     get: { model.pendingPaste != nil },
                     set: { if !$0 { model.pendingPaste = nil } }
-                ), titleVisibility: .visible) {
-                    Button("确认粘贴") { if let text = model.pendingPaste { model.pasteConfirmed(text) } }
+                ), titleVisibility: .visible, presenting: model.pendingPaste) { text in
+                    Button("确认粘贴") { model.pasteConfirmed(text) }
                     Button("取消", role: .cancel) { model.pendingPaste = nil }
-                } message: { Text("交互终端可能直接执行多行输入，请确认。") }
+                } message: { _ in Text("交互终端可能直接执行多行输入，请确认。") }
         }.task { model.start(session) }.onDisappear { model.stop(session) }
             .onChange(of: session.linkState) { _, state in
                 if state == .disconnected {

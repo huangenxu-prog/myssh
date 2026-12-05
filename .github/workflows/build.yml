@@ -1,7 +1,7 @@
 name: Build iOS IPA
 on:
   push:
-    branches: [main]
+    branches: [main, stability/2.1]
   workflow_dispatch:
 
 jobs:
@@ -9,6 +9,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Run stability policy tests
+        run: |
+          swiftc -swift-version 5 Sources/StabilityPolicy.swift Sources/OutputCapture.swift Tests/StabilityTests.swift -o /tmp/myssh-stability-tests
+          /tmp/myssh-stability-tests
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
