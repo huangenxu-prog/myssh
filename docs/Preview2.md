@@ -4,15 +4,14 @@
 
 ## 下载与校验
 
-完整包解压一次得到 IPA 和 SHA256SUMS.txt。备用分卷分别下载后，各自解压到同一空目录，保留 MySSH30p2.partaa、partab 等原名。在有 shasum 的终端执行以下命令，第一项校验使用完整包附带的 PARTS.sha256。分卷合并必须保持字母顺序。
+下载完整构建产物并解压一次，得到 IPA、SHA256SUMS.txt 和本说明。不再提供分卷。签名前在支持 shasum 的终端验证：
 
 ```sh
-cat MySSH30p2.part?? > MySSH-3.0-preview2-unsigned.ipa
-shasum -a 256 MySSH-3.0-preview2-unsigned.ipa
+shasum -a 256 -c SHA256SUMS.txt
 unzip -tq MySSH-3.0-preview2-unsigned.ipa
 ```
 
-与构建日志中原始 IPA 的散列或 SHA256SUMS.txt 比对。签名会改变散列，应先校验后签名。
+签名会改变散列，应先校验后签名。
 
 ## 真机顺序
 
