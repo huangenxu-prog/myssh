@@ -72,7 +72,7 @@ struct ContentView: View {
     private var shortcutDeletePresented: Binding<Bool> {
         Binding(get: { pendingShortcutDelete != nil }, set: { if !$0 { pendingShortcutDelete = nil } })
     }
-    private var mainPresentation: some View {
+    private var tabPresentation: some View {
         TabView(selection: $page) {
             NavigationStack {
                 serverPage.navigationDestination(isPresented: $showSettings) { settingsPage }
@@ -80,6 +80,9 @@ struct ContentView: View {
             NavigationStack { terminalPage }.tabItem { Label("终端", systemImage: "terminal") }.tag(Page.terminal)
             NavigationStack { shortcutPage }.tabItem { Label("快捷命令", systemImage: "bolt") }.tag(Page.shortcuts)
         }
+    }
+    private var lifecyclePresentation: some View {
+        tabPresentation
         .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { requestRecoveryForAll() }
@@ -105,6 +108,9 @@ struct ContentView: View {
                 for host in hosts { UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString) }
             }
         }
+    }
+    private var hostEditorPresentation: some View {
+        lifecyclePresentation
         .sheet(item: $editingHost) { host in
             HostEditor(host: host, onSave: { updated, password in
                 guard SSHPasswordStore.save(password, account: updated.credentialAccount) else {
@@ -114,6 +120,9 @@ struct ContentView: View {
                 SSHHostStore.save(hosts); editingHost = nil
             }, onDelete: { editingHost = nil; pendingDelete = host; showDelete = true }, onCancel: { editingHost = nil })
         }
+    }
+    private var hostDeletePresentation: some View {
+        hostEditorPresentation
         .confirmationDialog("删除服务器？", isPresented: $showDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 guard let host = pendingDelete else { return }
@@ -125,6 +134,9 @@ struct ContentView: View {
                 UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString)
             }
         }
+    }
+    private var hostChoicePresentation: some View {
+        hostDeletePresentation
         .confirmationDialog("选择服务器", isPresented: $chooseShortcutHost, titleVisibility: .visible) {
             ForEach(hosts.filter { pendingShortcut?.hostID == nil || pendingShortcut?.hostID == $0.id }) { host in
                 Button(host.displayName) {
@@ -134,6 +146,9 @@ struct ContentView: View {
             }
             Button("取消", role: .cancel) { pendingShortcut = nil }
         }
+    }
+    private var mainPresentation: some View {
+        hostChoicePresentation
         .alert("MySSH", isPresented: $showAlert) {
             if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
             Button("关闭", role: .cancel) { passwordHost = nil }
