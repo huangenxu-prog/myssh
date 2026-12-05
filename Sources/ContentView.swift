@@ -67,6 +67,12 @@ struct ContentView: View {
     @StateObject private var reachability = NetworkReachability()
     private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
     var body: some View {
+        shortcutPresentation
+    }
+    private var shortcutDeletePresented: Binding<Bool> {
+        Binding(get: { pendingShortcutDelete != nil }, set: { if !$0 { pendingShortcutDelete = nil } })
+    }
+    private var mainPresentation: some View {
         TabView(selection: $page) {
             NavigationStack {
                 serverPage.navigationDestination(isPresented: $showSettings) { settingsPage }
@@ -132,7 +138,10 @@ struct ContentView: View {
             if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
             Button("关闭", role: .cancel) { passwordHost = nil }
         } message: { Text(message) }
-        .confirmationDialog("删除快捷命令？", isPresented: Binding(get: { pendingShortcutDelete != nil }, set: { if !$0 { pendingShortcutDelete = nil } }), titleVisibility: .visible) {
+    }
+    private var shortcutPresentation: some View {
+        mainPresentation
+        .confirmationDialog("删除快捷命令？", isPresented: shortcutDeletePresented, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 if let item = pendingShortcutDelete {
                     shortcuts.removeAll { $0.id == item.id }; saveShortcuts()
