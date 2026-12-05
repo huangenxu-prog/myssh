@@ -5,7 +5,11 @@ import sys
 import traceback
 from pathlib import Path
 
-documents = Path.home() / "Documents"
+documents = Path(__file__).resolve().parent
+(documents / "preview2-python-started.json").write_text(json.dumps({
+    "python": sys.version, "cwd": os.getcwd(), "home": str(Path.home()),
+    "path": sys.path, "script": str(Path(__file__).resolve())
+}, indent=2))
 try:
     import numpy as np
     import matplotlib
