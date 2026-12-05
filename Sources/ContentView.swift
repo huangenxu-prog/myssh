@@ -500,6 +500,7 @@ private struct TerminalPane: View {
     @State private var showPTY = false
     @State private var showFiles = false
     @State private var confirmStop = false
+    @State private var pasteUnavailable = false
     @State private var followOutput = true
     init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void) {
         _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
@@ -569,11 +570,16 @@ private struct TerminalPane: View {
             HStack(spacing: 18) {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
                 Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
-                ToolbarPasteControl { pasted in
-                    guard !pasted.isEmpty, pasted != tab.draft else { return }
+                Button {
+                    guard let pasted = UIPasteboard.general.string, !pasted.isEmpty else {
+                        pasteUnavailable = true
+                        return
+                    }
+                    guard pasted != tab.draft else { return }
                     if tab.draft.isEmpty { tab.draft = pasted }
                     else { replacement = pasted; confirmReplace = true }
-                }.frame(width: 32, height: 36)
+                } label: { Image(systemName: "clipboard") }
+                    .accessibilityLabel("粘贴命令")
                 Button { session.clear() } label: { Image(systemName: "eraser") }
                     .accessibilityLabel("清屏").disabled(session.busy)
                 Spacer()
@@ -630,6 +636,11 @@ private struct TerminalPane: View {
             }
             .fullScreenCover(isPresented: $editor) {
                 ScriptEditor(command: tab.draft, complete: { tab.draft = $0; editor = false }, cancel: { editor = false })
+            }
+            .alert("无法粘贴", isPresented: $pasteUnavailable) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("剪贴板没有可用文本，或系统未允许粘贴。也可以长按命令输入框，使用系统粘贴菜单。")
             }
             .confirmationDialog("替换当前命令草稿？", isPresented: $confirmReplace, titleVisibility: .visible) {
                 Button("替换", role: .destructive) { tab.draft = replacement }
