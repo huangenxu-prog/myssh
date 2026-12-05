@@ -424,7 +424,7 @@ private struct TerminalPane: View {
                 Text("\(tab.host.username)@\(tab.host.address):\(tab.host.port)").font(.caption.monospaced()).lineLimit(1)
                 Spacer()
                 if session.busy { ProgressView().controlSize(.small) }
-                Text(session.checkingConnection ? "检查连接" : session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
+                Text(session.checkingConnection ? "检查连接" : session.activity == .connecting ? "连接中" : session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
                 Button("重连", action: reconnect).font(.caption).disabled(session.busy)
                 Menu {
                     Button("复制最近一次结果", systemImage: "doc.on.doc") {
@@ -504,16 +504,14 @@ private struct TerminalPane: View {
                 if !tab.draft.isEmpty {
                     Button { tab.draft = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.accessibilityLabel("清空命令").padding(.bottom, 9)
                 }
-                if session.checkingConnection {
-                    Button("执行") {}.buttonStyle(.borderedProminent).disabled(true)
-                } else if session.busy {
+                if session.activity == .command {
                     Button("中止", role: .destructive) { confirmStop = true }.buttonStyle(.bordered)
                 } else {
                 Button("执行") {
                     guard session.connected, !session.busy, !tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                     let command = tab.draft
+                    guard session.startCommand(command) else { return }
                     tab.remember(command); tab.draft = ""; focused = false
-                    Task { await session.run(command) }
                 }.buttonStyle(.borderedProminent).disabled(!session.connected || session.busy || tab.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
