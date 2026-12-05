@@ -1,0 +1,56 @@
+name: a-Shell upstream reproducibility pilot
+on:
+  push:
+    branches: [rebuild/ashell-integration]
+    paths:
+      - '.github/workflows/ashell-pilot.yml'
+      - 'docs/ashell-integration.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upstream:
+    name: ${{ matrix.scheme }} device
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [a-Shell-noPython, a-Shell]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: holzschu/a-shell
+          ref: 9d42fb6c7c12012274926a8eda7a29b3d3135c71
+          persist-credentials: false
+          path: upstream
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          version: '0.11.21'
+      - name: Verify toolchain and upstream manifest
+        working-directory: upstream
+        run: |
+          xcodebuild -version
+          git rev-parse HEAD
+          uv run ci/build-app.py package --check
+      - name: Verify public build or full framework prerequisites
+        working-directory: upstream
+        env:
+          SCHEME: ${{ matrix.scheme }}
+        run: |
+          if [ "$SCHEME" = a-Shell ]; then
+            uv run ci/build-app.py prepare "$SCHEME" device
+          else
+            uv run ci/build-app.py build "$SCHEME" device
+          fi
+      - name: Collect diagnostic summary
+        if: always()
+        run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/ashell-pilot-summary.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ashell-pilot-${{ matrix.scheme }}-summary
+          path: ${{ runner.temp }}/ashell-pilot-summary.md
+          if-no-files-found: error
