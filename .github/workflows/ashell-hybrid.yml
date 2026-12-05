@@ -205,6 +205,7 @@ jobs:
             ${{ runner.temp }}/preview2-test.png
             ${{ runner.temp }}/Acceptance.xcresult
             ${{ runner.temp }}/environment-test/*.log
+            ${{ runner.temp }}/simulator-diagnostics/
       - name: Collect diagnostics
         if: always()
         run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/hybrid-summary.md"
