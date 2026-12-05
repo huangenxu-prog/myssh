@@ -10,13 +10,6 @@ extension SSHHost {
 
 private enum Page: Hashable { case servers, terminal, shortcuts }
 
-private struct Shortcut: Identifiable, Codable {
-    var id = UUID()
-    var title: String
-    var command: String
-    var hostID: UUID? = nil
-}
-
 @MainActor
 private final class TerminalTab: ObservableObject, Identifiable {
     let id = UUID()
@@ -61,8 +54,8 @@ struct ContentView: View {
     @State private var showDelete = false
     @State private var showAlert = false
     @State private var message = ""
-    @State private var shortcuts: [Shortcut] = []
-    @State private var shortcutQuery = ""
+    @State private var shortcuts = ShortcutCatalog.load()
+    @State private var pendingShortcutDelete: Shortcut?
     @State private var editingShortcut: Shortcut?
     @AppStorage("myssh.appearance") private var appearance = "system"
     @AppStorage("myssh.fontSize") private var fontSize = 13.0
@@ -73,14 +66,6 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var reachability = NetworkReachability()
     private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
-    private let builtIns = [
-        Shortcut(title: "内存状态", command: "free -h"),
-        Shortcut(title: "磁盘空间", command: "df -h"),
-        Shortcut(title: "系统负载", command: "uptime"),
-        Shortcut(title: "容器状态", command: "docker ps"),
-        Shortcut(title: "异常服务", command: "systemctl --failed"),
-        Shortcut(title: "监听端口", command: "ss -lntp")
-    ]
     var body: some View {
         TabView(selection: $page) {
             NavigationStack {
@@ -90,10 +75,6 @@ struct ContentView: View {
             NavigationStack { shortcutPage }.tabItem { Label("快捷命令", systemImage: "bolt") }.tag(Page.shortcuts)
         }
         .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
-        .onAppear {
-            if let data = UserDefaults.standard.data(forKey: "myssh.shortcuts.v2"),
-               let values = try? JSONDecoder().decode([Shortcut].self, from: data) { shortcuts = values }
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { requestRecoveryForAll() }
             if phase == .background {
@@ -151,10 +132,19 @@ struct ContentView: View {
             if let host = passwordHost { Button("编辑服务器") { editingHost = host; passwordHost = nil } }
             Button("关闭", role: .cancel) { passwordHost = nil }
         } message: { Text(message) }
+        .confirmationDialog("删除快捷命令？", isPresented: Binding(get: { pendingShortcutDelete != nil }, set: { if !$0 { pendingShortcutDelete = nil } }), titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let item = pendingShortcutDelete {
+                    shortcuts.removeAll { $0.id == item.id }; saveShortcuts()
+                }
+                pendingShortcutDelete = nil
+            }
+        }
         .sheet(item: $editingShortcut) { item in
             ShortcutEditor(item: item, hosts: hosts) { updated in
                 if let i = shortcuts.firstIndex(where: { $0.id == updated.id }) { shortcuts[i] = updated }
-                else { shortcuts.append(updated) }
+                else if shortcuts.count < ShortcutCatalog.limit { shortcuts.append(updated) }
+                else { editingShortcut = nil; notify("快捷命令已达18项，请先删除不常用的命令。"); return }
                 saveShortcuts(); editingShortcut = nil
             }
         }
@@ -252,9 +242,14 @@ struct ContentView: View {
                     }.padding(.horizontal, 10)
                 }
                 if let tab = active {
-                    TerminalPane(tab: tab, fontSize: fontSize, shortcuts: (builtIns + shortcuts).filter { $0.hostID == nil || $0.hostID == tab.host.id }, reconnect: { reconnect(tab) }, saveCommand: { command in
-                        editingShortcut = Shortcut(title: String(command.prefix(while: { !$0.isNewline }).prefix(40)), command: command, hostID: nil)
-                    })
+                    TerminalPane(tab: tab, fontSize: fontSize,
+                        shortcuts: shortcuts.filter { $0.hostID == nil || $0.hostID == tab.host.id },
+                        canAddShortcut: shortcuts.count < ShortcutCatalog.limit,
+                        reconnect: { reconnect(tab) },
+                        saveCommand: { command in addShortcut(command: command) },
+                        editShortcut: { editingShortcut = $0 },
+                        deleteShortcut: { pendingShortcutDelete = $0 },
+                        moveShortcut: { item, offset in moveShortcut(item, by: offset, hostID: tab.host.id) })
                         .id(tab.id).padding(.horizontal, 10)
                 }
             }
@@ -277,51 +272,44 @@ struct ContentView: View {
                     }
             )
     }
+    // Transitional legacy tab, removed only when the real local terminal is integrated.
     private var shortcutPage: some View {
         List {
-            Section("系统管理") {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    ForEach(builtIns.filter(matchesShortcut)) { item in
-                        Button { fill(item) } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Image(systemName: "terminal").foregroundStyle(.blue)
-                                Text(item.title).font(.headline).foregroundStyle(.primary)
-                                Text(item.command).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                        }.buttonStyle(.plain)
+            ForEach(shortcuts) { item in
+                Button { fill(item) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title).foregroundStyle(.primary)
+                        Text(item.command).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
                     }
-                }.listRowBackground(Color.clear)
-            }
-            Section("我的命令") {
-                if shortcuts.isEmpty { Text("点击 + 保存常用命令或多行脚本").foregroundStyle(.secondary) }
-                else if shortcuts.filter(matchesShortcut).isEmpty { Text("没有匹配的快捷命令").foregroundStyle(.secondary) }
-                ForEach(shortcuts.filter(matchesShortcut)) { item in
-                    Button { fill(item) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.title).foregroundStyle(.primary)
-                            Text(item.command).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
-                            if let id = item.hostID { Text(hosts.first { $0.id == id }?.displayName ?? "已删除主机").font(.caption2).foregroundStyle(.secondary) }
-                        }
-                    }.swipeActions {
-                        Button("删除", role: .destructive) { shortcuts.removeAll { $0.id == item.id }; saveShortcuts() }
-                        Button("编辑") { editingShortcut = item }.tint(.blue)
-                    }
+                }.swipeActions {
+                    Button("删除", role: .destructive) { pendingShortcutDelete = item }
+                    Button("编辑") { editingShortcut = item }.tint(.blue)
                 }
             }
-        }.navigationTitle("快捷命令")
-            .searchable(text: $shortcutQuery, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索名称或命令")
-            .toolbar {
-            ToolbarItem(placement: .topBarTrailing) { Button { editingShortcut = Shortcut(title: "", command: "") } label: { Image(systemName: "plus") } }
+        }.navigationTitle("快捷命令").toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { addShortcut(command: "") } label: { Image(systemName: "plus") }
+                    .disabled(shortcuts.count >= ShortcutCatalog.limit)
+            }
         }
     }
-    private func matchesShortcut(_ item: Shortcut) -> Bool {
-        let query = shortcutQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty || item.title.localizedCaseInsensitiveContains(query) || item.command.localizedCaseInsensitiveContains(query)
+    private func addShortcut(command: String) {
+        guard shortcuts.count < ShortcutCatalog.limit else {
+            notify("快捷命令已达18项，请先删除不常用的命令。"); return
+        }
+        editingShortcut = Shortcut(title: String(command.prefix(while: { !$0.isNewline }).prefix(40)), command: command)
+    }
+    private func moveShortcut(_ item: Shortcut, by offset: Int, hostID: UUID) {
+        let visible = shortcuts.filter { $0.hostID == nil || $0.hostID == hostID }
+        guard let index = visible.firstIndex(where: { $0.id == item.id }), visible.indices.contains(index + offset),
+              let a = shortcuts.firstIndex(where: { $0.id == item.id }),
+              let b = shortcuts.firstIndex(where: { $0.id == visible[index + offset].id }) else { return }
+        shortcuts.swapAt(a, b)
+        saveShortcuts()
     }
     private func notify(_ text: String) { message = text; showAlert = true }
     private func saveShortcuts() {
-        if let data = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(data, forKey: "myssh.shortcuts.v2") }
+        ShortcutCatalog.save(shortcuts)
     }
     private func show(_ tab: TerminalTab) {
         activeTabID = tab.id
@@ -499,8 +487,15 @@ private struct TerminalPane: View {
     @ObservedObject var session: SSHSession
     let fontSize: Double
     let shortcuts: [Shortcut]
+    let canAddShortcut: Bool
     let reconnect: () -> Void
     let saveCommand: (String) -> Void
+    let editShortcut: (Shortcut) -> Void
+    let deleteShortcut: (Shortcut) -> Void
+    let moveShortcut: (Shortcut, Int) -> Void
+    @State private var showShortcutGrid = false
+    @State private var shortcutPageIndex = 0
+    @State private var shortcutAfterDismiss: (() -> Void)?
     @State private var exportDocument: MySSHLogDocument?
     @State private var exportFilename = "MySSH-log"
     @State private var exporting = false
@@ -519,9 +514,11 @@ private struct TerminalPane: View {
     @State private var confirmStop = false
     @State private var pasteUnavailable = false
     @State private var followOutput = true
-    init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], reconnect: @escaping () -> Void, saveCommand: @escaping (String) -> Void) {
+    init(tab: TerminalTab, fontSize: Double, shortcuts: [Shortcut], canAddShortcut: Bool, reconnect: @escaping () -> Void, saveCommand: @escaping (String) -> Void, editShortcut: @escaping (Shortcut) -> Void, deleteShortcut: @escaping (Shortcut) -> Void, moveShortcut: @escaping (Shortcut, Int) -> Void) {
         _tab = ObservedObject(wrappedValue: tab); _session = ObservedObject(wrappedValue: tab.session)
-        self.fontSize = fontSize; self.shortcuts = shortcuts; self.reconnect = reconnect; self.saveCommand = saveCommand
+        self.fontSize = fontSize; self.shortcuts = shortcuts; self.canAddShortcut = canAddShortcut
+        self.reconnect = reconnect; self.saveCommand = saveCommand
+        self.editShortcut = editShortcut; self.deleteShortcut = deleteShortcut; self.moveShortcut = moveShortcut
     }
     var body: some View {
         VStack(spacing: 8) {
@@ -589,7 +586,22 @@ private struct TerminalPane: View {
             }
             HStack(spacing: 18) {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
-                Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
+                Button {
+                    focused = false
+                    shortcutPageIndex = 0
+                    showShortcutGrid = true
+                } label: { Image(systemName: "bolt") }
+                    .accessibilityLabel("快捷命令")
+                    .popover(isPresented: $showShortcutGrid, arrowEdge: .bottom) {
+                        shortcutGrid
+                            .presentationCompactAdaptation(.popover)
+                    }
+                    .onChange(of: showShortcutGrid) { _, shown in
+                        if !shown, let action = shortcutAfterDismiss {
+                            shortcutAfterDismiss = nil
+                            action()
+                        }
+                    }
                 Button {
                     guard let pasted = UIPasteboard.general.string, !pasted.isEmpty else {
                         pasteUnavailable = true
@@ -684,6 +696,57 @@ private struct TerminalPane: View {
     }
     private func fill(_ command: String) {
         if tab.draft.isEmpty { tab.draft = command } else { replacement = command; confirmReplace = true }
+    }
+    private var shortcutGrid: some View {
+        let pageCount = max(1, (shortcuts.count + ShortcutCatalog.limit - 1) / ShortcutCatalog.limit)
+        let index = min(shortcutPageIndex, pageCount - 1)
+        let items = Array(shortcuts.dropFirst(index * ShortcutCatalog.limit).prefix(ShortcutCatalog.limit))
+        return VStack(spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                ForEach(items) { item in
+                    Button {
+                        afterShortcutGrid { fill(item.command) }
+                    } label: {
+                        Text(item.title).font(.subheadline).foregroundStyle(.primary)
+                            .lineLimit(2).multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("编辑", systemImage: "pencil") { afterShortcutGrid { editShortcut(item) } }
+                        Button("前移", systemImage: "arrow.left") { moveShortcut(item, -1) }
+                            .disabled(shortcuts.first?.id == item.id)
+                        Button("后移", systemImage: "arrow.right") { moveShortcut(item, 1) }
+                            .disabled(shortcuts.last?.id == item.id)
+                        Button("删除", systemImage: "trash", role: .destructive) { afterShortcutGrid { deleteShortcut(item) } }
+                    }
+                }
+                if canAddShortcut && items.count < ShortcutCatalog.limit {
+                    Button {
+                        afterShortcutGrid { saveCommand("") }
+                    } label: {
+                        Image(systemName: "plus").font(.body).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("新增快捷命令")
+                }
+            }
+            // Only shown for legacy users with more than 18 stored items. Never drop old scripts.
+            if pageCount > 1 {
+                HStack {
+                    Button { shortcutPageIndex = max(0, index - 1) } label: { Image(systemName: "chevron.left") }.disabled(index == 0)
+                    Spacer()
+                    Text("\(index + 1) / \(pageCount)").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { shortcutPageIndex = min(pageCount - 1, index + 1) } label: { Image(systemName: "chevron.right") }.disabled(index == pageCount - 1)
+                }.padding(.horizontal, 8)
+            }
+        }.padding(12).frame(width: 300)
+    }
+    private func afterShortcutGrid(_ action: @escaping () -> Void) {
+        shortcutAfterDismiss = action
+        showShortcutGrid = false
     }
     private func export(_ text: String) {
         let formatter = DateFormatter()

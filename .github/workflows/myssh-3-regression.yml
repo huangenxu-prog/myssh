@@ -19,6 +19,10 @@ jobs:
         run: |
           swiftc -swift-version 5 Sources/StabilityPolicy.swift Sources/OutputCapture.swift Tests/StabilityTests.swift -o /tmp/myssh-stability-tests
           /tmp/myssh-stability-tests
+      - name: Shortcut catalog migration tests
+        run: |
+          swiftc -swift-version 5 Sources/ShortcutCatalog.swift Tests/ShortcutCatalogTests.swift -o /tmp/myssh-shortcut-tests
+          /tmp/myssh-shortcut-tests
       - name: Real SSH integration tests
         timeout-minutes: 12
         run: bash Tests/run-ssh-integration.sh
