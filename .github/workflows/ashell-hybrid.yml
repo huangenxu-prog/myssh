@@ -41,6 +41,71 @@ jobs:
           gem install xcodeproj -v 1.27.0 --no-document
           ruby myssh/Integration/add-myssh-target.rb upstream/a-Shell.xcodeproj MySSHBridge
           git -C upstream diff --stat
+      - name: Configure isolated MySSH 3.0 preview identity and original MySSH icon
+        run: |
+          ruby -rxcodeproj -rfileutils -e '
+            project = Xcodeproj::Project.open("upstream/a-Shell.xcodeproj")
+            base = "com.huangenxu.myssh.preview"
+            names = {"a-Shell" => "", "a-Shell-Intents" => ".Intents", "a-Shell-IntentsUI" => ".IntentsUI"}
+            names.each do |name, suffix|
+              target = project.targets.find { |t| t.name == name } or abort("Missing target #{name}")
+              target.build_configurations.each do |config|
+                settings = config.build_settings
+                settings["PRODUCT_BUNDLE_IDENTIFIER"] = base + suffix
+                settings["MARKETING_VERSION"] = "3.0"
+                settings["CURRENT_PROJECT_VERSION"] = "11"
+                settings["APP_GROUP_PREFIX"] = "com.huangenxu.myssh.preview"
+                settings["PRODUCT_BUNDLE_PREFIX"] = "com.huangenxu.myssh.preview"
+                if suffix.empty?
+                  settings["ASSETCATALOG_COMPILER_APPICON_NAME"] = "MySSHPreviewIcon"
+                end
+              end
+              next unless suffix.empty?
+              catalogs = target.resources_build_phase.files_references.map(&:real_path).select { |p| File.directory?(p.join("AppIcon.appiconset")) }
+              abort("Expected exactly one host icon catalog") unless catalogs.size == 1
+              icon = "myssh/Sources/Assets.xcassets/AppIcon.appiconset"
+              abort("MySSH icon missing") unless File.file?(File.join(icon, "Contents.json")) && File.file?(File.join(icon, "IMG_2919.png"))
+              FileUtils.cp_r(icon, catalogs.first.join("MySSHPreviewIcon.appiconset"))
+            end
+            project.save
+          '
+          python3 - <<'PY'
+          import pathlib, plistlib
+          root = pathlib.Path("upstream")
+          base = "com.huangenxu.myssh.preview"
+          group = "group." + base
+          cloud = "iCloud." + base
+          targets = ("a-Shell", "a-Shell-Intents", "a-Shell-IntentsUI")
+          for name in targets:
+              folder = root / name
+              info = folder / "Info.plist"
+              data = plistlib.loads(info.read_bytes())
+              data["CFBundleDisplayName"] = "MySSH 3.0" if name == targets[0] else "MySSH " + name.split("-")[-1]
+              data["AppGroupIdentifier"] = group
+              if name == targets[0]:
+                  for item in data.get("CFBundleURLTypes", []):
+                      item["CFBundleURLName"] = base
+                      item["CFBundleURLSchemes"] = [s.replace("ashell", "myssh-local", 1) for s in item["CFBundleURLSchemes"]]
+                  if "NSUbiquitousContainers" in data:
+                      data["NSUbiquitousContainers"] = {cloud: v for v in data["NSUbiquitousContainers"].values()}
+                      data["NSUbiquitousContainers"][cloud]["NSUbiquitousContainerName"] = "MySSH"
+              info.write_bytes(plistlib.dumps(data, sort_keys=False))
+              ent = folder / (name + ".entitlements")
+              data = plistlib.loads(ent.read_bytes())
+              for key in ("com.apple.developer.icloud-container-identifiers", "com.apple.developer.ubiquity-container-identifiers"):
+                  if key in data:
+                      data[key] = [cloud]
+              data["com.apple.security.application-groups"] = [group]
+              ent.write_bytes(plistlib.dumps(data, sort_keys=False))
+              for src in folder.rglob("*.swift"):
+                  old = src.read_text()
+                  new = old.replace("group.AsheKube.a-Shell", group).replace("iCloud.AsheKube.app.a-Shell", cloud)
+                  new = new.replace("AsheKube.app.a-Shell.ExecuteCommand", base + ".ExecuteCommand")
+                  new = new.replace('"ashell:', '"myssh-local:').replace('hasPrefix("ashell")', 'hasPrefix("myssh-local")')
+                  if new != old:
+                      src.write_text(new)
+          print("Preview identity:", base, group, cloud)
+          PY
       - name: Resolve packages and isolate diagnosed C struct tag
         working-directory: upstream
         run: |
@@ -57,7 +122,51 @@ jobs:
           test -d "$app"
           du -sh "$app"
           du -sh "$app"/* | sort -h | tail -30
-          echo "Compile pilot only: original upstream bundle ID, no IPA, no signing, no device runtime verification."
+          echo "Preview build only: no signing or device runtime verification."
+      - name: Package unsigned isolated preview IPA and validate archive
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          app=".build/app/a-Shell-device/Build/Products/Debug-iphoneos/a-Shell.app"
+          output="$RUNNER_TEMP/myssh-preview"
+          mkdir -p "$output" "$RUNNER_TEMP/myssh-staging/Payload"
+          stage="$RUNNER_TEMP/myssh-staging"
+          /usr/bin/ditto "$app" "$stage/Payload/MySSH.app"
+          python3 - "$stage/Payload/MySSH.app" <<'PY'
+          import pathlib, plistlib, subprocess, sys
+          app = pathlib.Path(sys.argv[1])
+          p = plistlib.loads((app / "Info.plist").read_bytes())
+          base = "com.huangenxu.myssh.preview"
+          assert p["CFBundleIdentifier"] == base, p["CFBundleIdentifier"]
+          assert p["CFBundleDisplayName"] == "MySSH 3.0"
+          assert p["CFBundleShortVersionString"] == "3.0"
+          assert p["AppGroupIdentifier"] == "group." + base
+          assert all(s.startswith("myssh-local") for item in p["CFBundleURLTypes"] for s in item["CFBundleURLSchemes"])
+          assert p.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon"), "Missing compiled icon"
+          subprocess.run(["lipo", "-verify_arch", "arm64", str(app / p["CFBundleExecutable"])], check=True)
+          actual = set()
+          for ext in (app / "PlugIns").glob("*.appex"):
+              info = plistlib.loads((ext / "Info.plist").read_bytes())
+              actual.add(info["CFBundleIdentifier"])
+              assert info["CFBundleShortVersionString"] == p["CFBundleShortVersionString"]
+              assert info["CFBundleVersion"] == p["CFBundleVersion"]
+              subprocess.run(["lipo", "-verify_arch", "arm64", str(ext / info["CFBundleExecutable"])], check=True)
+          assert actual == {base + ".Intents", base + ".IntentsUI"}, actual
+          assert (app / "Frameworks").is_dir()
+          print("Verified preview identity, icon, arm64 executable, extensions and framework directory")
+          PY
+          (cd "$stage" && /usr/bin/zip -qry "$output/MySSH-3.0-preview-unsigned.ipa" Payload)
+          /usr/bin/unzip -tq "$output/MySSH-3.0-preview-unsigned.ipa"
+          (cd "$output" && shasum -a 256 MySSH-3.0-preview-unsigned.ipa > SHA256SUMS.txt)
+          ls -lh "$output"
+          printf '%s\n' 'Unsigned device preview; signing and physical-device runtime tests required.' 'Uses separate com.huangenxu.myssh.preview bundle ID. App Group and iCloud capabilities require matching provisioning; re-signing may omit capabilities and break Shortcuts/iCloud.' 'No runtime test or production security validation is implied by packaging.' > "$output/README.txt"
+      - name: Upload unsigned device preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: MySSH-3.0-preview-unsigned
+          path: ${{ runner.temp }}/myssh-preview/
+          compression-level: 0
+          if-no-files-found: error
       - name: Collect diagnostics
         if: always()
         run: cp "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/hybrid-summary.md"
