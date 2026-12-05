@@ -40,6 +40,12 @@ jobs:
           gem install xcodeproj -v 1.27.0 --no-document
           ruby myssh/Integration/add-myssh-target.rb upstream/a-Shell.xcodeproj MySSHBridge
           git -C upstream diff --stat
+      - name: Resolve packages and isolate diagnosed C struct tag
+        working-directory: upstream
+        run: |
+          xcodebuild -resolvePackageDependencies -project a-Shell.xcodeproj -scheme a-Shell -derivedDataPath .build/app/a-Shell-device
+          python3 ../myssh/Integration/namespace-crypto-tag.py .build/app/a-Shell-device/SourcePackages/checkouts
+          git -C .build/app/a-Shell-device/SourcePackages/checkouts/swift-crypto diff --stat
       - name: Compile hybrid device target
         working-directory: upstream
         run: uv run ci/build-app.py build a-Shell device
