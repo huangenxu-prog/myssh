@@ -34,7 +34,10 @@ enum SSHHostStore {
         let migrated = SSHHost(name: "我的 VPS", address: oldAddress, port: oldPort, username: oldUser)
         let oldAccount = "\(oldUser)@\(oldAddress):\(oldPort)"
         let oldPassword = SSHPasswordStore.load(account: oldAccount)
-        if !oldPassword.isEmpty { _ = SSHPasswordStore.save(oldPassword, account: migrated.credentialAccount) }
+        if !oldPassword.isEmpty && !SSHPasswordStore.save(oldPassword, account: migrated.credentialAccount) {
+            // Preserve the legacy entry for another migration attempt.
+            return []
+        }
         save([migrated])
         return [migrated]
     }

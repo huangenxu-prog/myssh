@@ -14,6 +14,10 @@ struct CommandRecord: Identifiable {
     var status = "正在执行"
     var tone = 0
     var elapsed: Double?
+    let capture = OutputCapture()
+    var copyText: String {
+        capture.copyText(fallback: [output, errors].filter { !$0.isEmpty }.joined(separator: "\n"))
+    }
 }
 
 struct HostMetrics {
@@ -35,7 +39,8 @@ final class SSHSession: ObservableObject {
     var busy: Bool { activity != .idle }
     var checkingConnection: Bool { activity == .checking }
     private(set) var canAutoRecover = false
-    private var generation = UUID()
+    private var commandID: UUID?
+    private var commandTask: Task<Void, Never>?
     @Published private(set) var hostKeyChallenge: HostKeyChallenge?
     private var client: SSHClient?
 
@@ -47,8 +52,6 @@ final class SSHSession: ObservableObject {
             log += "请填写有效的主机、端口和用户名\n"
             return
         }
-        generation = UUID()
-        canAutoRecover = false
         let previous = client
         client = nil
         linkState = .connecting
@@ -93,7 +96,7 @@ final class SSHSession: ObservableObject {
             let result = await gate.wait()
             dial.cancel(); timer.cancel()
             let newClient = try result.get()
-            guard newClient.isConnected else { throw MySSHError.unavailable }
+            guard newClient.isConnected else { try? await newClient.close(); throw MySSHError.unavailable }
             client = newClient
             linkState = .connected
             canAutoRecover = true
@@ -105,6 +108,14 @@ final class SSHSession: ObservableObject {
                     self.client = nil
                     self.linkState = .disconnected
                     self.log += "\nSSH 连接已中断；命令不会自动重发\n"
+                    if let id = self.commandID {
+                        // Allow an already-delivered exit receipt to settle first.
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                            guard let self, self.commandID == id else { return }
+                            self.abandonCommand("执行结果未知：连接中断，请核实服务器状态")
+                        }
+                    }
                 }
             }
             log += "已连接 \(user)@\(host):\(port)\n"
@@ -121,7 +132,7 @@ final class SSHSession: ObservableObject {
 
     var transcript: String {
         ([log] + records.map { record in
-            ["$ " + record.command, record.output, record.errors, record.status]
+            ["$ " + record.command, record.copyText, record.status]
                 .filter { !$0.isEmpty }.joined(separator: "\n")
         }).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
@@ -182,12 +193,20 @@ final class SSHSession: ObservableObject {
         records.append(record)
         if records.count > 50 { records.removeFirst(records.count - 50) }
         let i = records.count - 1
-        Task { await runAccepted(command, client: client, record: record, index: i) }
+        commandID = record.id
+        commandTask = Task { await runAccepted(command, client: client, record: record, index: i) }
         return true
     }
 
     private func runAccepted(_ command: String, client: SSHClient, record: CommandRecord, index i: Int) async {
-        defer { activity = .idle }
+        defer {
+            if commandID == record.id { commandID = nil; commandTask = nil; activity = .idle }
+        }
+        guard commandID == record.id else { return }
+        guard self.client === client, connected else {
+            abandonCommand("命令尚未发送：连接已失效，可从历史重新填入")
+            return
+        }
         var out = Data(), err = Data(), stderrTail = Data()
         let receipt = ExitReceipt()
         var reportedExit: Int?
@@ -199,6 +218,7 @@ final class SSHSession: ObservableObject {
             if buffer.readableBytes > remaining { clipped = true }
         }
         func refresh() {
+            guard commandID == record.id, records.indices.contains(i), records[i].id == record.id else { return }
             records[i].output = String(decoding: out, as: UTF8.self) + (outClipped ? "\n[输出超出显示上限]" : "")
             records[i].errors = String(decoding: err, as: UTF8.self) + (errClipped ? "\n[输出超出显示上限]" : "")
         }
@@ -206,9 +226,13 @@ final class SSHSession: ObservableObject {
             let stream = try await client.executeCommandStream(receipt.wrapped(command))
             var last = Date.distantPast
             for try await chunk in stream {
+                guard commandID == record.id, !Task.isCancelled else { return }
                 switch chunk {
-                case .stdout(let buffer): append(buffer, to: &out, clipped: &outClipped)
+                case .stdout(let buffer):
+                    record.capture.append(Data(buffer.readableBytesView))
+                    append(buffer, to: &out, clipped: &outClipped)
                 case .stderr(let buffer):
+                    record.capture.append(Data(buffer.readableBytesView))
                     stderrTail.append(contentsOf: buffer.readableBytesView)
                     let excess = max(0, stderrTail.count - ExitReceipt.tailLimit)
                     if excess > 0 {
@@ -221,9 +245,11 @@ final class SSHSession: ObservableObject {
         } catch let error as SSHClient.CommandFailed {
             reportedExit = error.exitCode
         } catch {
+            guard commandID == record.id else { return }
             records[i].status = "执行结果未知：\(error.localizedDescription)；请核实，不自动重试"
             records[i].tone = 3
         }
+        guard commandID == record.id else { return }
         let (remaining, confirmedExit) = receipt.extract(from: stderrTail)
         append(ByteBuffer(bytes: Array(remaining)), to: &err, clipped: &errClipped)
         if let code = reportedExit ?? confirmedExit {
@@ -237,8 +263,32 @@ final class SSHSession: ObservableObject {
             self.client = nil
             linkState = .disconnected
         }
+        record.capture.finish(receipt: confirmedExit.map { "\n" + receipt.token + String($0) + "\n" })
         refresh()
         records[i].elapsed = Date().timeIntervalSince(record.started)
+        trimOutputCache()
+    }
+
+    private func trimOutputCache() {
+        var total = records.reduce(0) { $0 + $1.capture.size }
+        for record in records where total > OutputCapture.sessionBudget {
+            total -= record.capture.size
+            record.capture.discard()
+        }
+    }
+
+    private func abandonCommand(_ message: String) {
+        guard let id = commandID else { return }
+        commandID = nil
+        commandTask?.cancel(); commandTask = nil
+        if let i = records.firstIndex(where: { $0.id == id }) {
+            records[i].status = message
+            records[i].tone = 3
+            records[i].elapsed = Date().timeIntervalSince(records[i].started)
+            records[i].capture.finish(receipt: nil)
+        }
+        activity = .idle
+        trimOutputCache()
     }
 
     func refreshMetrics() async {
@@ -270,7 +320,6 @@ final class SSHSession: ObservableObject {
         activity = .closing
         defer { activity = .idle }
         canAutoRecover = false
-        generation = UUID()
         let current = client
         client = nil
         linkState = .disconnected
@@ -279,12 +328,14 @@ final class SSHSession: ObservableObject {
     }
 
     func stopCommand() async {
-        guard activity == .command, let current = client else { return }
+        guard activity == .command else { return }
         // Closing transport does not prove that a remote process has stopped.
         canAutoRecover = false
+        let current = client
         client = nil
         linkState = .disconnected
-        Task { try? await current.close() }
+        abandonCommand("执行结果未知：用户已中止等待，请核实远端状态")
+        if let current { Task { try? await current.close() } }
         log += "\n已关闭 SSH 连接；请核实远端命令是否仍在运行\n"
     }
 

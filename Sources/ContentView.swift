@@ -25,6 +25,11 @@ private final class TerminalTab: ObservableObject, Identifiable {
     @Published var draft = ""
     @Published var proposedDraft: String?
     @Published var history: [String] = []
+    var recoveryTask: Task<Void, Never>?
+    var recoveryExhausted = false
+    var pendingProbe = false
+    var lastProbe = Date.distantPast
+    var closing = false
     @AppStorage("myssh.persistHistory") private var persistHistory = false
     init(host: SSHHost, number: Int) {
         self.host = host; self.number = number
@@ -33,7 +38,13 @@ private final class TerminalTab: ObservableObject, Identifiable {
     func remember(_ command: String) {
         history.removeAll { $0 == command }; history.insert(command, at: 0)
         if history.count > 50 { history.removeLast(history.count - 50) }
-        if persistHistory { UserDefaults.standard.set(history, forKey: "myssh.history." + host.id.uuidString) }
+        if persistHistory {
+            let key = "myssh.history." + host.id.uuidString
+            let prior = UserDefaults.standard.stringArray(forKey: key) ?? []
+            var seen = Set<String>()
+            let merged = (history + prior).filter { seen.insert($0).inserted }
+            UserDefaults.standard.set(Array(merged.prefix(50)), forKey: key)
+        }
     }
 }
 
@@ -57,7 +68,7 @@ struct ContentView: View {
     @State private var pendingShortcut: Shortcut?
     @State private var chooseShortcutHost = false
     @Environment(\.scenePhase) private var scenePhase
-    @State private var wasBackgrounded = false
+    @StateObject private var reachability = NetworkReachability()
     private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
     private let builtIns = [
         Shortcut(title: "内存状态", command: "free -h"),
@@ -81,18 +92,27 @@ struct ContentView: View {
                let values = try? JSONDecoder().decode([Shortcut].self, from: data) { shortcuts = values }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { wasBackgrounded = true }
-            if phase == .active && wasBackgrounded {
-                wasBackgrounded = false
-                for tab in sessions where !tab.session.busy && tab.session.hostKeyChallenge == nil {
-                    Task {
-                        let alive = await tab.session.validateIdleConnection()
-                        guard !alive, UIApplication.shared.applicationState == .active,
-                              sessions.contains(where: { $0.id == tab.id }),
-                              !tab.session.busy, tab.session.hostKeyChallenge == nil else { return }
-                        reconnect(tab)
-                    }
+            if phase == .active { requestRecoveryForAll() }
+            if phase == .background {
+                for tab in sessions { tab.recoveryTask?.cancel(); tab.pendingProbe = true }
+            }
+        }
+        .onChange(of: reachability.revision) { _, _ in
+            if scenePhase == .active && reachability.reachable { requestRecoveryForAll() }
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+                guard scenePhase == .active, reachability.reachable else { continue }
+                for tab in sessions where tab.session.canAutoRecover {
+                    let probe = tab.pendingProbe || Date().timeIntervalSince(tab.lastProbe) >= 60
+                    if !tab.session.connected || probe { recover(tab, probe: probe) }
                 }
+            }
+        }
+        .onChange(of: persistHistory) { _, enabled in
+            if !enabled {
+                for host in hosts { UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString) }
             }
         }
         .sheet(item: $editingHost) { host in
@@ -108,8 +128,11 @@ struct ContentView: View {
             Button("删除", role: .destructive) {
                 guard let host = pendingDelete else { return }
                 guard !sessions.contains(where: { $0.host.id == host.id }) else { notify("请先关闭此服务器的所有终端。"); return }
+                guard SSHPasswordStore.save("", account: host.credentialAccount) else {
+                    notify("凭据删除失败，请重试"); return
+                }
                 hosts.removeAll { $0.id == host.id }; SSHHostStore.save(hosts)
-                _ = SSHPasswordStore.save("", account: host.credentialAccount)
+                UserDefaults.standard.removeObject(forKey: "myssh.history." + host.id.uuidString)
             }
         }
         .confirmationDialog("选择服务器", isPresented: $chooseShortcutHost, titleVisibility: .visible) {
@@ -326,20 +349,75 @@ struct ContentView: View {
         tab.draft = command ?? ""
         sessions.append(tab)
         show(tab)
-        Task { await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password, hostPublicKey: host.hostPublicKey, authMode: host.authMode) }
+        reconnect(tab)
+    }
+    private func requestRecoveryForAll() {
+        for tab in sessions {
+            tab.recoveryExhausted = false
+            tab.pendingProbe = true
+            recover(tab, probe: true)
+        }
+    }
+    private func recover(_ tab: TerminalTab, probe: Bool) {
+        guard !tab.closing, tab.session.canAutoRecover, tab.session.hostKeyChallenge == nil,
+              !tab.recoveryExhausted, tab.recoveryTask == nil,
+              scenePhase == .active, reachability.reachable else { return }
+        if tab.session.busy { tab.pendingProbe = tab.pendingProbe || probe; return }
+        tab.recoveryTask = Task {
+            defer { tab.recoveryTask = nil }
+            tab.pendingProbe = false
+            tab.lastProbe = Date()
+            if tab.session.connected {
+                if !probe { return }
+                if await tab.session.validateIdleConnection() { return }
+            }
+            for delay in RecoveryPolicy.delays {
+                if delay > 0 {
+                    do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
+                }
+                guard !Task.isCancelled, !tab.closing, !tab.session.busy,
+                      tab.session.canAutoRecover, tab.session.hostKeyChallenge == nil,
+                      scenePhase == .active, reachability.reachable,
+                      sessions.contains(where: { $0.id == tab.id }) else { return }
+                if tab.session.connected { return }
+                guard await dial(tab, interactive: false) else {
+                    tab.recoveryExhausted = true
+                    return
+                }
+                if tab.session.connected { tab.lastProbe = Date(); return }
+            }
+            tab.recoveryExhausted = true
+        }
     }
     private func reconnect(_ tab: TerminalTab) {
-        guard !tab.session.busy, let host = hosts.first(where: { $0.id == tab.host.id }),
-              let port = Int(host.port) else { return }
+        guard !tab.closing, !tab.session.busy, tab.recoveryTask == nil else { return }
+        tab.recoveryExhausted = false
+        tab.recoveryTask = Task {
+            defer { tab.recoveryTask = nil }
+            _ = await dial(tab, interactive: true)
+            tab.lastProbe = Date()
+        }
+    }
+    // Returns false for a configuration error; transport failures may be retried.
+    private func dial(_ tab: TerminalTab, interactive: Bool) async -> Bool {
+        guard !tab.closing, !tab.session.busy, let host = hosts.first(where: { $0.id == tab.host.id }),
+              let port = Int(host.port) else { return false }
         guard host.address == tab.host.address, host.port == tab.host.port, host.username == tab.host.username else {
-            notify("服务器地址、端口或用户名已改变，请关闭旧终端后重新连接。"); return
+            if interactive { notify("服务器地址、端口或用户名已改变，请关闭旧终端后重新连接。") }
+            return false
         }
         let password = SSHPasswordStore.load(account: host.credentialAccount)
-        guard !password.isEmpty else { passwordHost = host; notify("请先保存 SSH 密码或私钥。"); return }
-        Task { await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password, hostPublicKey: host.hostPublicKey, authMode: host.authMode) }
+        guard !password.isEmpty else {
+            if interactive { passwordHost = host; notify("请先保存 SSH 密码或私钥。") }
+            return false
+        }
+        await tab.session.connect(host: host.address.trimmingCharacters(in: .whitespacesAndNewlines), port: port, user: host.username, password: password, hostPublicKey: host.hostPublicKey, authMode: host.authMode)
+        return true
     }
     private func close(_ tab: TerminalTab) {
-        guard !tab.session.busy else { notify("会话正在执行或连接，请等待结束。"); return }
+        guard !tab.closing, !tab.session.busy else { notify("会话正在执行或连接，请等待结束。"); return }
+        tab.closing = true
+        tab.recoveryTask?.cancel()
         Task {
             await tab.session.disconnect(); sessions.removeAll { $0.id == tab.id }
             if activeTabID == tab.id { activeTabID = sessions.last?.id }
@@ -428,7 +506,7 @@ private struct TerminalPane: View {
                 Button("重连", action: reconnect).font(.caption).disabled(session.busy)
                 Menu {
                     Button("复制最近一次结果", systemImage: "doc.on.doc") {
-                        if let record = session.records.last { UIPasteboard.general.string = record.output + (record.errors.isEmpty ? "" : "\n" + record.errors) }
+                        if let record = session.records.last { UIPasteboard.general.string = record.copyText }
                     }.disabled(session.records.isEmpty)
                     Button("复制全部终端内容", systemImage: "doc.on.clipboard") {
                         UIPasteboard.general.string = session.transcript
@@ -475,7 +553,10 @@ private struct TerminalPane: View {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
                 Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
                 PasteButton(payloadType: String.self) { strings in
-                    tab.draft += strings.joined(separator: "\n")
+                    let pasted = strings.joined(separator: "\n")
+                    guard !pasted.isEmpty, pasted != tab.draft else { return }
+                    if tab.draft.isEmpty { tab.draft = pasted }
+                    else { replacement = pasted; confirmReplace = true }
                 }.labelStyle(.iconOnly).tint(.secondary).accessibilityLabel("粘贴命令")
                 Button { session.clear() } label: { Image(systemName: "eraser") }
                     .accessibilityLabel("清屏").disabled(session.busy)
@@ -548,7 +629,7 @@ private struct TerminalPane: View {
                 Spacer()
                 Menu {
                     Button("复制命令") { UIPasteboard.general.string = record.command }
-                    Button("复制结果") { UIPasteboard.general.string = record.output + "\n" + record.errors }
+                    Button("复制结果") { UIPasteboard.general.string = record.copyText }
                     Button("重新填入") { fill(record.command) }
                     Button(collapsed.contains(record.id) ? "展开输出" : "折叠输出") {
                         if collapsed.contains(record.id) { collapsed.remove(record.id) } else { collapsed.insert(record.id) }
@@ -580,7 +661,10 @@ private struct ScriptEditor: View {
                 HStack {
                     Text("\(command.components(separatedBy: .newlines).count) 行").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    PasteButton(payloadType: String.self) { strings in command += strings.joined(separator: "\n") }
+                    PasteButton(payloadType: String.self) { strings in
+                        let pasted = strings.joined(separator: "\n")
+                        if !pasted.isEmpty && pasted != command { command = pasted }
+                    }
                     Button("清空", role: .destructive) { command = "" }
                 }.padding()
             }.navigationTitle("脚本编辑器").navigationBarTitleDisplayMode(.inline).toolbar {

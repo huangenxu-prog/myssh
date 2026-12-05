@@ -29,8 +29,8 @@ enum SSHPasswordStore {
             kSecAttrAccount as String: account
         ]
         if password.isEmpty {
-            SecItemDelete(query as CFDictionary)
-            return true
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
         }
         let attributes: [String: Any] = [
             kSecValueData as String: data,
