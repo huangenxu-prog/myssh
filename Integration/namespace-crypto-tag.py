@@ -10,6 +10,7 @@ import json
 import pathlib
 import re
 import subprocess
+import stat
 import sys
 
 checkouts = pathlib.Path(sys.argv[1]).resolve()
@@ -36,6 +37,10 @@ for path in (crypto / "Sources").rglob("*"):
     old = path.read_text(encoding="utf-8")
     new, count = pattern.subn(renamed, old)
     if count:
+        # SwiftPM checkout files are read-only; enable owner writes only on matched files.
+        if path.is_symlink():
+            raise SystemExit(f"Unexpected symlink: {path}")
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
         path.write_text(new, encoding="utf-8")
         changes.append({"file": str(path.relative_to(crypto)), "count": count})
 if not changes or f"struct {renamed}" not in c_header.read_text():
