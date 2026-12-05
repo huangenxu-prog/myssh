@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension SSHHost {
     var displayColor: Color {
@@ -56,6 +57,7 @@ struct ContentView: View {
     @State private var pendingShortcut: Shortcut?
     @State private var chooseShortcutHost = false
     @Environment(\.scenePhase) private var scenePhase
+    @State private var wasBackgrounded = false
     private var active: TerminalTab? { sessions.first { $0.id == activeTabID } }
     private let builtIns = [
         Shortcut(title: "内存状态", command: "free -h"),
@@ -77,6 +79,21 @@ struct ContentView: View {
         .onAppear {
             if let data = UserDefaults.standard.data(forKey: "myssh.shortcuts.v2"),
                let values = try? JSONDecoder().decode([Shortcut].self, from: data) { shortcuts = values }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { wasBackgrounded = true }
+            if phase == .active && wasBackgrounded {
+                wasBackgrounded = false
+                for tab in sessions where !tab.session.busy && tab.session.hostKeyChallenge == nil {
+                    Task {
+                        let alive = await tab.session.validateIdleConnection()
+                        guard !alive, UIApplication.shared.applicationState == .active,
+                              sessions.contains(where: { $0.id == tab.id }),
+                              !tab.session.busy, tab.session.hostKeyChallenge == nil else { return }
+                        reconnect(tab)
+                    }
+                }
+            }
         }
         .sheet(item: $editingHost) { host in
             HostEditor(host: host, onSave: { updated, password in
@@ -407,12 +424,19 @@ private struct TerminalPane: View {
                 Text("\(tab.host.username)@\(tab.host.address):\(tab.host.port)").font(.caption.monospaced()).lineLimit(1)
                 Spacer()
                 if session.busy { ProgressView().controlSize(.small) }
-                Text(session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
+                Text(session.checkingConnection ? "检查连接" : session.busy ? "处理中" : session.connected ? "已连接" : "未连接").font(.caption).foregroundStyle(session.connected ? Color.green : Color.secondary)
                 Button("重连", action: reconnect).font(.caption).disabled(session.busy)
                 Menu {
-                    Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }
-                    Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }
-                } label: { Image(systemName: "ellipsis.circle") }.disabled(!session.connected || session.busy)
+                    Button("复制最近一次结果", systemImage: "doc.on.doc") {
+                        if let record = session.records.last { UIPasteboard.general.string = record.output + (record.errors.isEmpty ? "" : "\n" + record.errors) }
+                    }.disabled(session.records.isEmpty)
+                    Button("复制全部终端内容", systemImage: "doc.on.clipboard") {
+                        UIPasteboard.general.string = session.transcript
+                    }.disabled(session.transcript.isEmpty)
+                    Divider()
+                    Button("交互终端", systemImage: "terminal") { focused = false; showPTY = true }.disabled(!session.connected || session.busy)
+                    Button("SFTP 文件", systemImage: "folder") { focused = false; showFiles = true }.disabled(!session.connected || session.busy)
+                } label: { Image(systemName: "ellipsis.circle") }
             }
             if let challenge = session.hostKeyChallenge {
                 VStack(alignment: .leading, spacing: 8) {
@@ -436,7 +460,7 @@ private struct TerminalPane: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        Text(session.log.isEmpty ? "SSH 终端" : session.log).font(.caption.monospaced()).foregroundStyle(.gray)
+                        Text(session.log.isEmpty ? "SSH 终端" : session.log).font(.caption.monospaced()).foregroundStyle(.gray).textSelection(.enabled)
                         ForEach(session.records.filter { search.isEmpty || ($0.command + $0.output + $0.errors).localizedCaseInsensitiveContains(search) }) { record in
                             recordView(record)
                         }
@@ -450,7 +474,9 @@ private struct TerminalPane: View {
             HStack(spacing: 18) {
                 Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("历史命令")
                 Menu { ForEach(shortcuts) { item in Button(item.title) { fill(item.command) } } } label: { Image(systemName: "bolt") }
-                Button { if let text = UIPasteboard.general.string { tab.draft += text } } label: { Image(systemName: "clipboard") }
+                PasteButton(payloadType: String.self) { strings in
+                    tab.draft += strings.joined(separator: "\n")
+                }.labelStyle(.iconOnly).tint(.secondary).accessibilityLabel("粘贴命令")
                 Button { session.clear() } label: { Image(systemName: "eraser") }
                     .accessibilityLabel("清屏").disabled(session.busy)
                 Spacer()
@@ -478,7 +504,9 @@ private struct TerminalPane: View {
                 if !tab.draft.isEmpty {
                     Button { tab.draft = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.accessibilityLabel("清空命令").padding(.bottom, 9)
                 }
-                if session.busy {
+                if session.checkingConnection {
+                    Button("执行") {}.buttonStyle(.borderedProminent).disabled(true)
+                } else if session.busy {
                     Button("中止", role: .destructive) { confirmStop = true }.buttonStyle(.bordered)
                 } else {
                 Button("执行") {
@@ -554,7 +582,7 @@ private struct ScriptEditor: View {
                 HStack {
                     Text("\(command.components(separatedBy: .newlines).count) 行").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("粘贴") { if let text = UIPasteboard.general.string { command += text } }
+                    PasteButton(payloadType: String.self) { strings in command += strings.joined(separator: "\n") }
                     Button("清空", role: .destructive) { command = "" }
                 }.padding()
             }.navigationTitle("脚本编辑器").navigationBarTitleDisplayMode(.inline).toolbar {

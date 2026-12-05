@@ -31,6 +31,7 @@ final class SSHSession: ObservableObject {
     @Published private(set) var metricError = ""
     @Published private(set) var connected = false
     @Published private(set) var busy = false
+    @Published private(set) var checkingConnection = false
     @Published private(set) var hostKeyChallenge: HostKeyChallenge?
     private var client: SSHClient?
 
@@ -94,6 +95,48 @@ final class SSHSession: ObservableObject {
                 log = challenge.changed ? "服务器公钥与已保存公钥不一致，已阻止连接" : "等待首次确认服务器公钥（尚未认证）"
             } else { log += "连接失败：\(error.localizedDescription)\n" }
         }
+    }
+
+    var transcript: String {
+        ([log] + records.map { record in
+            ["$ " + record.command, record.output, record.errors, record.status]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+        }).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    // Probe only an idle transport. Never replay an application command.
+    func validateIdleConnection() async -> Bool {
+        guard !busy else { return true }
+        guard connected, let current = client, current.isConnected else {
+            connected = false
+            return false
+        }
+        busy = true
+        checkingConnection = true
+        let timeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            guard let self, self.checkingConnection, self.client === current else { return }
+            self.client = nil
+            self.connected = false
+            self.log += "\nSSH 连接检查超时，正在恢复连接\n"
+            try? await current.close()
+        }
+        defer {
+            timeout.cancel()
+            checkingConnection = false
+            busy = false
+        }
+        do {
+            _ = try await current.executeCommand("true")
+            if self.client === current, current.isConnected, connected { return true }
+        } catch {}
+        if self.client === current {
+            self.client = nil
+            connected = false
+            try? await current.close()
+            log += "\nSSH 连接检查失败，正在恢复连接\n"
+        }
+        return false
     }
 
     func trustFirstHostKey() -> Bool {
@@ -198,7 +241,7 @@ final class SSHSession: ObservableObject {
     }
 
     func stopCommand() async {
-        guard busy, let current = client else { return }
+        guard busy, !checkingConnection, let current = client else { return }
         // Closing transport does not prove that a remote process has stopped.
         client = nil
         connected = false
